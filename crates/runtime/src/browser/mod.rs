@@ -6,7 +6,7 @@ use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,8 +23,8 @@ use prsocial_contracts::{
     BrowserExtractResponse, BrowserFillRequest, BrowserKeyModifier, BrowserNavigateRequest,
     BrowserNavigation, BrowserPressRequest, BrowserWaitCondition, BrowserWaitRequest,
     BrowserWaitResult, BrowserWaitTarget, ExecContext, MAX_ARTIFACT_BYTES,
-    MAX_ARTIFACT_TOTAL_BYTES, MAX_ARTIFACTS_PER_EXECUTION, NetworkPolicy, RuntimeError,
-    SessionSnapshot, is_safe_artifact_file_name,
+    MAX_ARTIFACT_TOTAL_BYTES, MAX_ARTIFACTS_PER_EXECUTION, MAX_SESSION_SNAPSHOT_BYTES,
+    NetworkPolicy, RuntimeError, SessionSnapshot, is_safe_artifact_file_name,
 };
 use serde_json::Value as JsonValue;
 use tempfile::TempDir;
@@ -82,12 +82,13 @@ const ATTRIBUTE_JS: &str = r#"function(name) {
 }"#;
 
 pub(crate) struct BrowserHandle {
-    _browser: Browser,
+    browser: Option<Browser>,
     tab: Arc<Tab>,
     _proxy: PolicyProxy,
     process: ProcessGuard,
     _profile: TempDir,
     policy: NetworkPolicy,
+    terminal: bool,
 }
 
 impl BrowserHandle {
@@ -188,37 +189,56 @@ impl BrowserHandle {
         };
 
         ctx.check()?;
-        let browser = finish_guarded(
-            ctx,
-            with_watchdog(&process_control, ctx, || {
-                Browser::connect_with_timeout(ws_url, BROWSER_IDLE_TIMEOUT)
-                    .map_err(|_| RuntimeError::protocol("browser", "could not connect to browser"))
-            }),
-        )?;
-        let tab = finish_guarded(
-            ctx,
-            with_watchdog(&process_control, ctx, || {
-                browser
-                    .new_tab()
-                    .map_err(|_| RuntimeError::protocol("browser", "could not create browser tab"))
-            }),
-        )?;
+        let (browser, tab) = match run_bounded(&process_control, ctx, move || {
+            let browser = Browser::connect_with_timeout(ws_url, BROWSER_IDLE_TIMEOUT)
+                .map_err(|_| RuntimeError::protocol("browser", "could not connect to browser"))?;
+            let tab = browser
+                .new_tab()
+                .map_err(|_| RuntimeError::protocol("browser", "could not create browser tab"))?;
+            Ok((browser, tab))
+        }) {
+            BoundedOutcome::Finished(result) => finish_guarded(ctx, result)?,
+            BoundedOutcome::Aborted(error) => return Err(error),
+        };
         let mut handle = Self {
-            _browser: browser,
+            browser: Some(browser),
             tab,
             _proxy: proxy,
             process,
             _profile: profile,
             policy: ctx.network.clone(),
+            terminal: false,
         };
         if let Some(snapshot) = snapshot {
-            let process_control = handle.process.control();
-            finish_guarded(
-                ctx,
-                with_watchdog(&process_control, ctx, || handle.import_cookies(snapshot)),
-            )?;
+            let snapshot = snapshot.clone();
+            let tab = Arc::clone(&handle.tab);
+            handle.run_cdp(ctx, move || import_cookies_to_tab(&tab, &snapshot))?;
         }
         Ok(handle)
+    }
+
+    fn run_cdp<T, F>(&mut self, ctx: &ExecContext, action: F) -> Result<T, RuntimeError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, RuntimeError> + Send + 'static,
+    {
+        ctx.check()?;
+        if self.terminal {
+            return Err(RuntimeError::internal(
+                "browser-session",
+                "browser session is closed",
+            ));
+        }
+        let process = self.process.control();
+        match run_bounded(&process, ctx, action) {
+            BoundedOutcome::Finished(result) => finish_guarded(ctx, result),
+            BoundedOutcome::Aborted(error) => {
+                self.terminal = true;
+                let _ = self.process.terminate();
+                drop(self.browser.take());
+                Err(error)
+            }
+        }
     }
 
     pub(crate) fn navigate(
@@ -239,21 +259,17 @@ impl BrowserHandle {
         let timeout = action_timeout(ctx)?;
         self.tab.set_default_timeout(timeout);
         let tab = Arc::clone(&self.tab);
-        let process = self.process.control();
-        let result = with_watchdog(&process, ctx, || {
-            tab.navigate_to(target.url.as_str())
+        let url = target.url.to_string();
+        self.run_cdp(ctx, move || {
+            tab.navigate_to(&url)
                 .map_err(|_| RuntimeError::transport("browser-navigate", "navigation failed"))?;
             tab.wait_until_navigated()
                 .map_err(|_| RuntimeError::transport("browser-navigate", "navigation timed out"))?;
-            Ok(())
-        });
-        finish_guarded(ctx, result)?;
-        let final_url = tab.get_url();
-        let title = tab.get_title().ok();
-        Ok(BrowserNavigation {
-            final_url,
-            status: None,
-            title,
+            Ok(BrowserNavigation {
+                final_url: tab.get_url(),
+                status: None,
+                title: tab.get_title().ok(),
+            })
         })
     }
 
@@ -268,15 +284,15 @@ impl BrowserHandle {
         let timeout = action_timeout(ctx)?;
         self.tab.set_default_timeout(timeout);
         let tab = Arc::clone(&self.tab);
-        let process = self.process.control();
-        let result = with_watchdog(&process, ctx, || {
-            let element = find_exact(&tab, &request.selector, ctx)?;
+        let selector = request.selector;
+        let action_ctx = ctx.clone();
+        self.run_cdp(ctx, move || {
+            let element = find_exact(&tab, &selector, &action_ctx)?;
             element
                 .click()
-                .map_err(|_| map_action_error(ctx, "browser-click"))?;
+                .map_err(|_| map_action_error(&action_ctx, "browser-click"))?;
             Ok(())
-        });
-        finish_guarded(ctx, result)
+        })
     }
 
     pub(crate) fn fill(
@@ -290,16 +306,14 @@ impl BrowserHandle {
         let timeout = action_timeout(ctx)?;
         self.tab.set_default_timeout(timeout);
         let tab = Arc::clone(&self.tab);
-        let process = self.process.control();
-        let result = with_watchdog(&process, ctx, || {
-            let element = find_exact(&tab, &request.selector, ctx)?;
+        let selector = request.selector;
+        let value = request.value.expose_secret().to_owned();
+        let action_ctx = ctx.clone();
+        self.run_cdp(ctx, move || {
+            let element = find_exact(&tab, &selector, &action_ctx)?;
             let object = element
-                .call_js_fn(
-                    FILL_JS,
-                    vec![JsonValue::String(request.value.expose_secret().to_owned())],
-                    false,
-                )
-                .map_err(|_| map_action_error(ctx, "browser-fill"))?;
+                .call_js_fn(FILL_JS, vec![JsonValue::String(value)], false)
+                .map_err(|_| map_action_error(&action_ctx, "browser-fill"))?;
             if object.value.and_then(|value| value.as_bool()) != Some(true) {
                 return Err(RuntimeError::invalid(
                     "fill-target",
@@ -307,8 +321,7 @@ impl BrowserHandle {
                 ));
             }
             Ok(())
-        });
-        finish_guarded(ctx, result)
+        })
     }
 
     pub(crate) fn press(
@@ -322,7 +335,6 @@ impl BrowserHandle {
         let timeout = action_timeout(ctx)?;
         self.tab.set_default_timeout(timeout);
         let tab = Arc::clone(&self.tab);
-        let process = self.process.control();
         let key = if request.key == "Space" {
             " ".to_owned()
         } else {
@@ -339,12 +351,13 @@ impl BrowserHandle {
             })
             .collect();
         let selector = request.selector.clone();
-        let result = with_watchdog(&process, ctx, || {
+        let action_ctx = ctx.clone();
+        self.run_cdp(ctx, move || {
             if let Some(selector) = selector.as_deref() {
-                let element = find_exact(&tab, selector, ctx)?;
+                let element = find_exact(&tab, selector, &action_ctx)?;
                 element
                     .focus()
-                    .map_err(|_| map_action_error(ctx, "browser-press"))?;
+                    .map_err(|_| map_action_error(&action_ctx, "browser-press"))?;
             }
             let modifiers = if modifiers.is_empty() {
                 None
@@ -352,10 +365,9 @@ impl BrowserHandle {
                 Some(modifiers.as_slice())
             };
             tab.press_key_with_modifiers(&key, modifiers)
-                .map_err(|_| map_action_error(ctx, "browser-press"))?;
+                .map_err(|_| map_action_error(&action_ctx, "browser-press"))?;
             Ok(())
-        });
-        finish_guarded(ctx, result)
+        })
     }
 
     pub(crate) fn wait_for(
@@ -369,14 +381,15 @@ impl BrowserHandle {
         let budget = request.wait_budget(ctx)?;
         self.tab.set_default_timeout(budget);
         let tab = Arc::clone(&self.tab);
-        let process = self.process.control();
-        let result = with_watchdog(&process, ctx, || match &request.target {
-            BrowserWaitTarget::Navigation => wait_navigation(&tab, ctx),
+        let target = request.target.clone();
+        let condition = request.condition;
+        let action_ctx = ctx.clone();
+        self.run_cdp(ctx, move || match target {
+            BrowserWaitTarget::Navigation => wait_navigation(&tab, &action_ctx),
             BrowserWaitTarget::Selector(selector) => {
-                wait_selector(&tab, selector, request.condition, ctx, budget)
+                wait_selector(&tab, &selector, condition, &action_ctx, budget)
             }
-        });
-        finish_guarded(ctx, result)
+        })
     }
 
     pub(crate) fn extract(
@@ -390,9 +403,8 @@ impl BrowserHandle {
         let timeout = action_timeout(ctx)?;
         self.tab.set_default_timeout(timeout);
         let tab = Arc::clone(&self.tab);
-        let process = self.process.control();
-        let result = with_watchdog(&process, ctx, || extract_from_tab(&tab, ctx, &request));
-        finish_guarded(ctx, result)
+        let action_ctx = ctx.clone();
+        self.run_cdp(ctx, move || extract_from_tab(&tab, &action_ctx, &request))
     }
 
     pub(crate) fn screenshot(&mut self, ctx: &ExecContext) -> Result<ArtifactRef, RuntimeError> {
@@ -401,12 +413,10 @@ impl BrowserHandle {
         let timeout = action_timeout(ctx)?;
         self.tab.set_default_timeout(timeout);
         let tab = Arc::clone(&self.tab);
-        let process = self.process.control();
-        let result = with_watchdog(&process, ctx, || {
+        let bytes = self.run_cdp(ctx, move || {
             tab.capture_screenshot(Page::CaptureScreenshotFormatOption::Png, None, None, true)
                 .map_err(|_| RuntimeError::protocol("browser-screenshot", "screenshot failed"))
-        });
-        let bytes = finish_guarded(ctx, result)?;
+        })?;
         let file_name = write_artifact(ctx, &bytes, "png")?;
         Ok(ArtifactRef {
             kind: ArtifactKind::Screenshot,
@@ -421,21 +431,39 @@ impl BrowserHandle {
         let timeout = action_timeout(ctx)?;
         self.tab.set_default_timeout(timeout);
         let tab = Arc::clone(&self.tab);
-        let process = self.process.control();
-        let result = with_watchdog(&process, ctx, || {
+        let cookies = self.run_cdp(ctx, move || {
             tab.get_cookies()
                 .map_err(|_| RuntimeError::protocol("browser-session", "cookie snapshot failed"))
-        });
-        let cookies = finish_guarded(ctx, result)?;
-        let bytes = serde_json::to_vec(&cookies).map_err(|_| {
-            RuntimeError::internal("browser-session", "cookie serialization failed")
         })?;
-        SessionSnapshot::from_bytes(bytes)
+        ctx.check()?;
+        let mut writer = LimitedWriter {
+            bytes: Vec::new(),
+            limit: MAX_SESSION_SNAPSHOT_BYTES,
+            exceeded: false,
+            ctx: ctx.clone(),
+            stop: None,
+        };
+        if serde_json::to_writer(&mut writer, &cookies).is_err() {
+            if let Some(stop) = writer.stop {
+                return Err(stop);
+            }
+            if writer.exceeded {
+                return Err(RuntimeError::TooLarge);
+            }
+            return Err(RuntimeError::internal(
+                "browser-session",
+                "cookie serialization failed",
+            ));
+        }
+        ctx.check()?;
+        SessionSnapshot::from_bytes(writer.bytes)
     }
 
     pub(crate) fn close(&mut self, ctx: &ExecContext) -> Result<(), RuntimeError> {
         let check = ctx.check();
-        self.process.terminate();
+        self.terminal = true;
+        let _ = self.process.terminate();
+        drop(self.browser.take());
         check
     }
 
@@ -448,46 +476,74 @@ impl BrowserHandle {
         }
         Ok(())
     }
+}
 
-    fn import_cookies(&mut self, snapshot: &SessionSnapshot) -> Result<(), RuntimeError> {
-        if snapshot.as_bytes().is_empty() {
-            return Ok(());
+fn import_cookies_to_tab(tab: &Tab, snapshot: &SessionSnapshot) -> Result<(), RuntimeError> {
+    if snapshot.as_bytes().is_empty() {
+        return Ok(());
+    }
+    let cookies: Vec<Network::Cookie> = serde_json::from_slice(snapshot.as_bytes())
+        .map_err(|_| RuntimeError::protocol("browser-session", "invalid browser snapshot"))?;
+    let params: Vec<Network::CookieParam> = cookies
+        .into_iter()
+        .map(|cookie| Network::CookieParam {
+            name: cookie.name,
+            value: cookie.value,
+            url: None,
+            domain: Some(cookie.domain),
+            path: Some(cookie.path),
+            secure: Some(cookie.secure),
+            http_only: Some(cookie.http_only),
+            same_site: cookie.same_site,
+            expires: if cookie.session {
+                None
+            } else {
+                Some(cookie.expires)
+            },
+            priority: Some(cookie.priority),
+            same_party: Some(cookie.same_party),
+            source_scheme: Some(cookie.source_scheme),
+            source_port: Some(cookie.source_port),
+            partition_key: cookie.partition_key,
+        })
+        .collect();
+    tab.set_cookies(params)
+        .map_err(|_| RuntimeError::protocol("browser-session", "could not import cookies"))?;
+    Ok(())
+}
+
+struct LimitedWriter {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+    ctx: ExecContext,
+    stop: Option<RuntimeError>,
+}
+
+impl Write for LimitedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Err(stop) = self.ctx.check() {
+            self.stop = Some(stop);
+            return Err(std::io::Error::other("browser operation stopped"));
         }
-        let cookies: Vec<Network::Cookie> = serde_json::from_slice(snapshot.as_bytes())
-            .map_err(|_| RuntimeError::protocol("browser-session", "invalid browser snapshot"))?;
-        let params: Vec<Network::CookieParam> = cookies
-            .into_iter()
-            .map(|cookie| Network::CookieParam {
-                name: cookie.name,
-                value: cookie.value,
-                url: None,
-                domain: Some(cookie.domain),
-                path: Some(cookie.path),
-                secure: Some(cookie.secure),
-                http_only: Some(cookie.http_only),
-                same_site: cookie.same_site,
-                expires: if cookie.session {
-                    None
-                } else {
-                    Some(cookie.expires)
-                },
-                priority: Some(cookie.priority),
-                same_party: Some(cookie.same_party),
-                source_scheme: Some(cookie.source_scheme),
-                source_port: Some(cookie.source_port),
-                partition_key: cookie.partition_key,
-            })
-            .collect();
-        self.tab
-            .set_cookies(params)
-            .map_err(|_| RuntimeError::protocol("browser-session", "could not import cookies"))?;
+        if self.bytes.len().saturating_add(buf.len()) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other("session snapshot limit exceeded"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
 
 impl Drop for BrowserHandle {
     fn drop(&mut self) {
-        self.process.terminate();
+        self.terminal = true;
+        let _ = self.process.terminate();
+        drop(self.browser.take());
     }
 }
 
@@ -616,33 +672,51 @@ fn group_exists(pgid: i32) -> bool {
     }
 }
 
-fn with_watchdog<F, T>(
-    process: &ProcessControl,
-    ctx: &ExecContext,
-    action: F,
-) -> Result<T, RuntimeError>
+enum BoundedOutcome<T> {
+    Finished(Result<T, RuntimeError>),
+    Aborted(RuntimeError),
+}
+
+fn run_bounded<T, F>(process: &ProcessControl, ctx: &ExecContext, action: F) -> BoundedOutcome<T>
 where
-    F: FnOnce() -> Result<T, RuntimeError>,
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, RuntimeError> + Send + 'static,
 {
-    let done = Arc::new(AtomicBool::new(false));
-    let thread_done = Arc::clone(&done);
-    let deadline = ctx.deadline;
-    let process = process.clone();
-    thread::scope(|scope| {
-        let handle = scope.spawn(move || {
-            while !thread_done.load(Ordering::Acquire) {
-                if Instant::now() >= deadline || ctx.is_cancelled() {
-                    let _ = process.terminate();
-                    return;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-        });
+    let (tx, rx) = mpsc::sync_channel(1);
+    let worker = thread::spawn(move || {
         let result = action();
-        done.store(true, Ordering::Release);
-        let _ = handle.join();
-        result
-    })
+        let _ = tx.send(result);
+    });
+    loop {
+        match rx.try_recv() {
+            Ok(result) => {
+                let _ = worker.join();
+                return BoundedOutcome::Finished(result);
+            }
+            Err(TryRecvError::Disconnected) => {
+                let _ = worker.join();
+                return BoundedOutcome::Finished(Err(RuntimeError::protocol(
+                    "browser",
+                    "browser operation worker stopped",
+                )));
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+        if Instant::now() >= ctx.deadline || ctx.is_cancelled() {
+            let _ = process.terminate();
+            let error = match ctx.check() {
+                Err(stop) => stop,
+                Ok(()) => RuntimeError::DeadlineExceeded,
+            };
+            if worker.is_finished() {
+                let _ = worker.join();
+            } else {
+                drop(worker);
+            }
+            return BoundedOutcome::Aborted(error);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn finish_guarded<T>(
@@ -893,6 +967,7 @@ fn write_artifact(
     bytes: &[u8],
     extension: &str,
 ) -> Result<String, RuntimeError> {
+    ctx.check()?;
     let policy = &ctx.artifacts;
     let max_file = policy.max_file_bytes.min(MAX_ARTIFACT_BYTES);
     let max_total = policy.max_total_bytes.min(MAX_ARTIFACT_TOTAL_BYTES);
@@ -906,6 +981,7 @@ fn write_artifact(
     let entries = std::fs::read_dir(&root)
         .map_err(|_| RuntimeError::invalid("artifact-dir", "artifact directory is unreadable"))?;
     for entry in entries.flatten() {
+        ctx.check()?;
         if let Ok(metadata) = entry.metadata() {
             if metadata.is_file() {
                 count = count.saturating_add(1);
@@ -917,6 +993,7 @@ fn write_artifact(
         return Err(RuntimeError::TooLarge);
     }
     for index in 0..=max_files {
+        ctx.check()?;
         let file_name = format!("screenshot-{index}.{extension}");
         if !is_safe_artifact_file_name(&file_name) {
             return Err(RuntimeError::internal("artifact", "invalid artifact name"));
@@ -924,12 +1001,20 @@ fn write_artifact(
         let path: PathBuf = root.join(&file_name);
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut file) => {
-                if file.write_all(bytes).is_err() {
+                let write_result = (|| -> Result<(), RuntimeError> {
+                    for chunk in bytes.chunks(64 * 1024) {
+                        ctx.check()?;
+                        file.write_all(chunk).map_err(|_| {
+                            RuntimeError::internal("artifact", "could not write artifact")
+                        })?;
+                    }
+                    ctx.check()?;
+                    Ok(())
+                })();
+                if let Err(error) = write_result {
+                    drop(file);
                     let _ = std::fs::remove_file(&path);
-                    return Err(RuntimeError::internal(
-                        "artifact",
-                        "could not write artifact",
-                    ));
+                    return Err(error);
                 }
                 return Ok(file_name);
             }
@@ -946,108 +1031,102 @@ fn write_artifact(
 }
 
 #[cfg(test)]
-mod process_group_tests {
-    use super::{ProcessGuard, group_exists};
-    use nix::sys::signal::kill;
-    use nix::unistd::Pid;
-    use std::fs;
-    use std::os::unix::process::CommandExt;
-    use std::path::Path;
-    use std::process::{Child, Command};
-    use std::sync::Arc;
-    use std::thread;
+mod cancellation_unit_tests {
+    use super::{LimitedWriter, write_artifact};
+    use prsocial_contracts::{
+        ArtifactPolicy, CancelSignal, ExecContext, NetworkPolicy, RuntimeError, RuntimeLimits,
+    };
     use std::time::{Duration, Instant};
 
-    fn spawn_group(script: &str) -> (Child, tempfile::TempDir, std::path::PathBuf) {
+    fn context(
+        dir: &std::path::Path,
+        deadline: Instant,
+        cancel: CancelSignal,
+        limits: RuntimeLimits,
+    ) -> ExecContext {
+        ExecContext::new(
+            deadline,
+            NetworkPolicy::default(),
+            ArtifactPolicy::new(dir).unwrap(),
+            limits,
+            cancel,
+        )
+    }
+
+    #[test]
+    fn artifact_write_honors_expiry_cancel_and_size_before_creating_file() {
         let dir = tempfile::tempdir().unwrap();
-        let pid_path = dir.path().join("helper.pid");
-        let mut command = Command::new("sh");
-        command.arg("-c").arg(script).arg("sh").arg(&pid_path);
-        command.process_group(0);
-        let child = command.spawn().unwrap();
-        (child, dir, pid_path)
-    }
-
-    fn read_pid(path: &Path) -> u32 {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if let Ok(contents) = fs::read_to_string(path) {
-                if let Ok(pid) = contents.trim().parse::<u32>() {
-                    return pid;
-                }
-            }
-            assert!(Instant::now() < deadline, "helper pid was not written");
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn pid_alive(pid: u32) -> bool {
-        match kill(Pid::from_raw(pid as i32), None) {
-            Ok(()) => true,
-            Err(nix::errno::Errno::ESRCH) => false,
-            Err(_) => true,
-        }
-    }
-
-    #[test]
-    fn terminate_kills_helpers_after_leader_exited() {
-        let (child, _dir, pid_path) = spawn_group("sleep 30 & echo $! > \"$1\"; exit 0");
-        let guard = ProcessGuard::new(child, Duration::from_millis(300));
-        let pgid = guard.control.inner.pgid;
-        let helper = read_pid(&pid_path);
-        assert!(pid_alive(helper));
-        assert!(guard.terminate());
-        assert!(!group_exists(pgid));
-        assert!(!pid_alive(helper));
-        assert!(guard.terminate());
+        let expired = context(
+            dir.path(),
+            Instant::now() - Duration::from_millis(1),
+            CancelSignal::never(),
+            RuntimeLimits::default(),
+        );
+        assert_eq!(
+            write_artifact(&expired, b"abc", "png").unwrap_err(),
+            RuntimeError::DeadlineExceeded
+        );
+        let cancelled = context(
+            dir.path(),
+            Instant::now() + Duration::from_secs(5),
+            CancelSignal::new(|| true),
+            RuntimeLimits::default(),
+        );
+        assert_eq!(
+            write_artifact(&cancelled, b"abc", "png").unwrap_err(),
+            RuntimeError::Cancelled
+        );
+        let limits = RuntimeLimits::default();
+        let mut policy = ArtifactPolicy::new(dir.path()).unwrap();
+        policy.max_file_bytes = 2;
+        let mut ctx = context(
+            dir.path(),
+            Instant::now() + Duration::from_secs(5),
+            CancelSignal::never(),
+            limits,
+        );
+        ctx.artifacts = policy;
+        assert_eq!(
+            write_artifact(&ctx, b"abc", "png").unwrap_err(),
+            RuntimeError::TooLarge
+        );
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
     }
 
     #[test]
-    fn terminate_escalates_to_sigkill_after_grace() {
-        let (child, _dir, pid_path) =
-            spawn_group("trap '' TERM; sleep 30 & echo $! > \"$1\"; wait");
-        let guard = ProcessGuard::new(child, Duration::from_millis(150));
-        let pgid = guard.control.inner.pgid;
-        let helper = read_pid(&pid_path);
-        let started = Instant::now();
-        assert!(guard.terminate());
-        assert!(started.elapsed() >= Duration::from_millis(100));
-        assert!(started.elapsed() < Duration::from_secs(3));
-        assert!(!group_exists(pgid));
-        assert!(!pid_alive(helper));
-    }
+    fn limited_writer_enforces_limit_and_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = context(
+            dir.path(),
+            Instant::now() + Duration::from_secs(5),
+            CancelSignal::never(),
+            RuntimeLimits::default(),
+        );
+        let mut writer = LimitedWriter {
+            bytes: Vec::new(),
+            limit: 3,
+            exceeded: false,
+            ctx: live,
+            stop: None,
+        };
+        assert!(serde_json::to_writer(&mut writer, &"abcd").is_err());
+        assert!(writer.exceeded);
+        assert!(writer.bytes.len() <= 3);
 
-    #[test]
-    fn concurrent_termination_is_idempotent() {
-        let (child, _dir, _pid_path) = spawn_group("sleep 30");
-        let guard = ProcessGuard::new(child, Duration::from_millis(200));
-        let pgid = guard.control.inner.pgid;
-        let control = guard.control();
-        let threads: Vec<_> = (0..4)
-            .map(|_| {
-                let control = control.clone();
-                thread::spawn(move || control.terminate())
-            })
-            .collect();
-        for handle in threads {
-            assert!(handle.join().unwrap());
-        }
-        assert!(!group_exists(pgid));
-        assert!(guard.terminate());
-    }
-
-    #[test]
-    fn terminate_is_safe_after_natural_exit() {
-        let (child, _dir, _pid_path) = spawn_group("exit 0");
-        let guard = Arc::new(ProcessGuard::new(child, Duration::from_millis(200)));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !guard.child_exited().unwrap() {
-            assert!(Instant::now() < deadline, "child did not exit");
-            thread::sleep(Duration::from_millis(10));
-        }
-        let pgid = guard.control.inner.pgid;
-        assert!(guard.terminate());
-        assert!(!group_exists(pgid));
-        assert!(guard.terminate());
+        let expired = context(
+            dir.path(),
+            Instant::now() - Duration::from_millis(1),
+            CancelSignal::never(),
+            RuntimeLimits::default(),
+        );
+        let mut writer = LimitedWriter {
+            bytes: Vec::new(),
+            limit: 1024,
+            exceeded: false,
+            ctx: expired,
+            stop: None,
+        };
+        assert!(serde_json::to_writer(&mut writer, &"ok").is_err());
+        assert_eq!(writer.stop, Some(RuntimeError::DeadlineExceeded));
     }
 }

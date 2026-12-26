@@ -17,7 +17,8 @@ pub use config::RuntimeConfig;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 use prsocial_contracts::{
     ArtifactRef, BrowserCapabilities, BrowserClickRequest, BrowserExtractMode,
@@ -82,21 +83,17 @@ impl RuntimeHost {
 
     fn with_session<T>(
         &self,
+        ctx: &ExecContext,
         session: &BrowserSession,
         action: impl FnOnce(&mut BrowserHandle) -> Result<T, RuntimeError>,
     ) -> Result<T, RuntimeError> {
         let handle = {
-            let sessions = self
-                .sessions
-                .lock()
-                .map_err(|_| RuntimeError::internal("browser-session", "session lock poisoned"))?;
+            let sessions = lock_with_context(&self.sessions, ctx)?;
             sessions.get(session.token()).cloned().ok_or_else(|| {
                 RuntimeError::invalid("browser-session", "unknown browser session")
             })?
         };
-        let mut handle = handle
-            .lock()
-            .map_err(|_| RuntimeError::internal("browser-session", "session lock poisoned"))?;
+        let mut handle = lock_with_context(&handle, ctx)?;
         action(&mut handle)
     }
 }
@@ -177,7 +174,7 @@ impl RuntimeApi for RuntimeHost {
         session: &BrowserSession,
         request: BrowserNavigateRequest,
     ) -> Result<BrowserNavigation, RuntimeError> {
-        self.with_session(session, |handle| handle.navigate(ctx, request))
+        self.with_session(ctx, session, |handle| handle.navigate(ctx, request))
     }
 
     fn browser_click(
@@ -186,7 +183,7 @@ impl RuntimeApi for RuntimeHost {
         session: &BrowserSession,
         request: BrowserClickRequest,
     ) -> Result<(), RuntimeError> {
-        self.with_session(session, |handle| handle.click(ctx, request))
+        self.with_session(ctx, session, |handle| handle.click(ctx, request))
     }
 
     fn browser_fill(
@@ -195,7 +192,7 @@ impl RuntimeApi for RuntimeHost {
         session: &BrowserSession,
         request: BrowserFillRequest,
     ) -> Result<(), RuntimeError> {
-        self.with_session(session, |handle| handle.fill(ctx, request))
+        self.with_session(ctx, session, |handle| handle.fill(ctx, request))
     }
 
     fn browser_press(
@@ -204,7 +201,7 @@ impl RuntimeApi for RuntimeHost {
         session: &BrowserSession,
         request: BrowserPressRequest,
     ) -> Result<(), RuntimeError> {
-        self.with_session(session, |handle| handle.press(ctx, request))
+        self.with_session(ctx, session, |handle| handle.press(ctx, request))
     }
 
     fn browser_wait_for(
@@ -213,7 +210,7 @@ impl RuntimeApi for RuntimeHost {
         session: &BrowserSession,
         request: BrowserWaitRequest,
     ) -> Result<BrowserWaitResult, RuntimeError> {
-        self.with_session(session, |handle| handle.wait_for(ctx, request))
+        self.with_session(ctx, session, |handle| handle.wait_for(ctx, request))
     }
 
     fn browser_extract(
@@ -222,7 +219,7 @@ impl RuntimeApi for RuntimeHost {
         session: &BrowserSession,
         request: BrowserExtractRequest,
     ) -> Result<BrowserExtractResponse, RuntimeError> {
-        self.with_session(session, |handle| handle.extract(ctx, request))
+        self.with_session(ctx, session, |handle| handle.extract(ctx, request))
     }
 
     fn browser_screenshot(
@@ -230,7 +227,7 @@ impl RuntimeApi for RuntimeHost {
         ctx: &ExecContext,
         session: &BrowserSession,
     ) -> Result<ArtifactRef, RuntimeError> {
-        self.with_session(session, |handle| handle.screenshot(ctx))
+        self.with_session(ctx, session, |handle| handle.screenshot(ctx))
     }
 
     fn browser_snapshot(
@@ -238,7 +235,7 @@ impl RuntimeApi for RuntimeHost {
         ctx: &ExecContext,
         session: &BrowserSession,
     ) -> Result<SessionSnapshot, RuntimeError> {
-        self.with_session(session, |handle| handle.snapshot(ctx))
+        self.with_session(ctx, session, |handle| handle.snapshot(ctx))
     }
 
     fn browser_close(
@@ -246,18 +243,63 @@ impl RuntimeApi for RuntimeHost {
         ctx: &ExecContext,
         session: &BrowserSession,
     ) -> Result<(), RuntimeError> {
+        let cleanup_budget = ctx.limits.shutdown_grace.max(Duration::from_secs(5));
         let handle = {
-            let mut sessions = self
-                .sessions
-                .lock()
-                .map_err(|_| RuntimeError::internal("browser-session", "session lock poisoned"))?;
+            let mut sessions = lock_for_cleanup(&self.sessions, cleanup_budget)?;
             sessions.remove(session.token()).ok_or_else(|| {
                 RuntimeError::invalid("browser-session", "unknown browser session")
             })?
         };
-        let mut handle = handle
-            .lock()
-            .map_err(|_| RuntimeError::internal("browser-session", "session lock poisoned"))?;
-        handle.close(ctx)
+        let lock_target = Arc::clone(&handle);
+        let result = match lock_for_cleanup(&lock_target, cleanup_budget) {
+            Ok(mut handle) => handle.close(ctx),
+            Err(error) => Err(error),
+        };
+        drop(lock_target);
+        drop(handle);
+        result
+    }
+}
+
+fn lock_with_context<'a, T>(
+    mutex: &'a Mutex<T>,
+    ctx: &ExecContext,
+) -> Result<MutexGuard<'a, T>, RuntimeError> {
+    loop {
+        ctx.check()?;
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(RuntimeError::internal(
+                    "browser-session",
+                    "session lock poisoned",
+                ));
+            }
+            Err(TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn lock_for_cleanup<'a, T>(
+    mutex: &'a Mutex<T>,
+    timeout: Duration,
+) -> Result<MutexGuard<'a, T>, RuntimeError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(RuntimeError::internal(
+                        "browser-session",
+                        "session lock busy during cleanup",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 }
