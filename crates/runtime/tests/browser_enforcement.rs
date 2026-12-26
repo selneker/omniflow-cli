@@ -180,7 +180,7 @@ fn browser_network_policy_blocks_redirect_subresource_websocket_and_service_work
         RuntimeLimits::default(),
         CancelSignal::never(),
     );
-    let host = RuntimeHost::new(RuntimeConfig {
+    let host = RuntimeHost::new_with_test_enforcement(RuntimeConfig {
         browser_path: Some(chrome),
         browser_allow_no_sandbox: false,
         extra_ca_bundle: None,

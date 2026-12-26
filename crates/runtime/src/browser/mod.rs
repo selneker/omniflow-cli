@@ -31,11 +31,6 @@ use tempfile::TempDir;
 
 use self::proxy::PolicyProxy;
 
-/// Security gate: remains false until the browser traffic-class enforcement
-/// tests (redirect, subresource, WebSocket, service worker, click/press
-/// navigation) pass.
-pub(crate) const NETWORK_POLICY_ENFORCEMENT_VERIFIED: bool = true;
-
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
 const BROWSER_ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 // headless_chrome uses this as its idle event-loop timeout and CDP call timeout.
@@ -101,10 +96,11 @@ impl BrowserHandle {
         ctx: &ExecContext,
         snapshot: Option<&SessionSnapshot>,
         allow_no_sandbox: bool,
+        enforcement_verified: bool,
     ) -> Result<Self, RuntimeError> {
         ctx.check()?;
         ctx.network.validate()?;
-        if !NETWORK_POLICY_ENFORCEMENT_VERIFIED {
+        if !enforcement_verified {
             return Err(RuntimeError::policy(
                 "browser-policy",
                 "browser network-policy enforcement is not verified; launch refused",

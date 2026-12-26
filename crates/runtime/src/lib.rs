@@ -27,7 +27,7 @@ use prsocial_contracts::{
     Runtime as RuntimeApi, RuntimeError, SessionSnapshot,
 };
 
-use crate::browser::{BrowserHandle, NETWORK_POLICY_ENFORCEMENT_VERIFIED};
+use crate::browser::BrowserHandle;
 use crate::http::HttpClient;
 use crate::platform::Platform;
 
@@ -36,12 +36,26 @@ pub struct RuntimeHost {
     http: HttpClient,
     browser_binary: Option<PathBuf>,
     browser_allow_no_sandbox: bool,
+    browser_enforcement_verified: bool,
     sessions: Mutex<HashMap<String, Arc<Mutex<BrowserHandle>>>>,
     next_token: AtomicU64,
 }
 
 impl RuntimeHost {
     pub fn new(config: RuntimeConfig) -> Result<Self, RuntimeError> {
+        Self::new_inner(config, false)
+    }
+
+    #[doc(hidden)]
+    #[cfg(debug_assertions)]
+    pub fn new_with_test_enforcement(config: RuntimeConfig) -> Result<Self, RuntimeError> {
+        Self::new_inner(config, true)
+    }
+
+    fn new_inner(
+        config: RuntimeConfig,
+        browser_enforcement_verified: bool,
+    ) -> Result<Self, RuntimeError> {
         if config.browser_allow_no_sandbox {
             eprintln!(
                 "warning: browser sandbox disabled by trusted startup configuration; \
@@ -56,6 +70,7 @@ impl RuntimeHost {
             http,
             browser_binary,
             browser_allow_no_sandbox: config.browser_allow_no_sandbox,
+            browser_enforcement_verified,
             sessions: Mutex::new(HashMap::new()),
             next_token: AtomicU64::new(1),
         })
@@ -100,7 +115,7 @@ impl RuntimeApi for RuntimeHost {
     }
 
     fn browser_capabilities(&self) -> BrowserCapabilities {
-        if self.browser_binary.is_none() || !NETWORK_POLICY_ENFORCEMENT_VERIFIED {
+        if self.browser_binary.is_none() || !self.browser_enforcement_verified {
             return BrowserCapabilities::default();
         }
         BrowserCapabilities {
@@ -141,6 +156,7 @@ impl RuntimeApi for RuntimeHost {
             ctx,
             snapshot.as_ref(),
             self.browser_allow_no_sandbox,
+            self.browser_enforcement_verified,
         )?;
         let token = format!(
             "{}-{}",

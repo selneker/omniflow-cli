@@ -206,7 +206,7 @@ fn context(
 }
 
 fn host(chrome: PathBuf) -> RuntimeHost {
-    RuntimeHost::new(RuntimeConfig {
+    RuntimeHost::new_with_test_enforcement(RuntimeConfig {
         browser_path: Some(chrome),
         browser_allow_no_sandbox: false,
         extra_ca_bundle: None,
@@ -809,7 +809,7 @@ fn browser_capabilities_cancellation_deadline_and_cleanup() {
         chrome.display()
     );
 
-    let unavailable = RuntimeHost::new(RuntimeConfig {
+    let unavailable = RuntimeHost::new_with_test_enforcement(RuntimeConfig {
         browser_path: Some(PathBuf::from("/nonexistent/prsocial-chrome")),
         browser_allow_no_sandbox: false,
         extra_ca_bundle: None,
@@ -824,6 +824,28 @@ fn browser_capabilities_cancellation_deadline_and_cleanup() {
     let fixture = Fixture::start();
     let artifact_dir = tempfile::tempdir().unwrap();
     let policy = fixture.policy();
+    let production = RuntimeHost::new(RuntimeConfig {
+        browser_path: Some(chrome.clone()),
+        browser_allow_no_sandbox: false,
+        extra_ca_bundle: None,
+    })
+    .unwrap();
+    let production_caps = production.browser_capabilities();
+    assert!(!production_caps.available);
+    assert!(!production_caps.network_policy_enforced);
+    assert!(production_caps.operations.is_empty());
+    assert!(production_caps.extract_modes.is_empty());
+    let production_ctx = context(
+        policy.clone(),
+        artifact_dir.path(),
+        Duration::from_secs(10),
+        RuntimeLimits::default(),
+        CancelSignal::never(),
+    );
+    assert!(matches!(
+        production.browser_open(&production_ctx, None).unwrap_err(),
+        RuntimeError::PolicyDenied { .. }
+    ));
     let host = host(chrome);
     let caps = host.browser_capabilities();
     assert!(caps.available);
