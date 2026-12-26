@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use prsocial_contracts::{AppPaths, BrowserAvailability, PlatformKind, RuntimeError, RuntimeErrorKind};
+use prsocial_contracts::RuntimeError;
 
 const BROWSER_CANDIDATES: &[&str] = &[
     "chromium",
@@ -11,6 +11,19 @@ const BROWSER_CANDIDATES: &[&str] = &[
     "google-chrome",
     "chrome",
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlatformKind {
+    Linux,
+    Termux,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppPaths {
+    pub data_dir: PathBuf,
+    pub config_dir: PathBuf,
+    pub cache_dir: PathBuf,
+}
 
 #[derive(Clone, Debug)]
 pub struct Platform {
@@ -24,8 +37,7 @@ impl Platform {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .ok_or_else(|| platform_error("HOME is not set"))?;
-        let termux = is_termux();
-        let kind = if termux {
+        let kind = if is_termux() {
             PlatformKind::Termux
         } else {
             PlatformKind::Linux
@@ -59,9 +71,8 @@ pub fn is_termux() -> bool {
     if env::var_os("TERMUX_VERSION").is_some() || env::var_os("TERMUX__PREFIX").is_some() {
         return true;
     }
-    let prefix = env::var_os("PREFIX").map(PathBuf::from);
-    prefix
-        .as_deref()
+    env::var_os("PREFIX")
+        .map(PathBuf::from)
         .is_some_and(|p| p.starts_with("/data/data/com.termux"))
 }
 
@@ -100,24 +111,6 @@ pub fn discover_browser(explicit: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-/// Browser availability is gated by the runtime's network-policy enforcement status.
-pub fn browser_availability(
-    explicit: Option<&Path>,
-    network_policy_enforced: bool,
-) -> BrowserAvailability {
-    let Some(path) = discover_browser(explicit) else {
-        return BrowserAvailability::Unavailable {
-            reason: "no Chromium executable found".to_owned(),
-        };
-    };
-    if !network_policy_enforced {
-        return BrowserAvailability::Unavailable {
-            reason: "browser network-policy enforcement is not available".to_owned(),
-        };
-    }
-    BrowserAvailability::Available { executable: path }
-}
-
 fn env_path(key: &str) -> Option<PathBuf> {
     env::var_os(key)
         .filter(|v| !v.is_empty())
@@ -136,5 +129,5 @@ fn create_private_dir(dir: &Path) -> Result<(), RuntimeError> {
 }
 
 fn platform_error(message: impl Into<String>) -> RuntimeError {
-    RuntimeError::new(RuntimeErrorKind::Platform, message, false)
+    RuntimeError::internal("platform", message)
 }

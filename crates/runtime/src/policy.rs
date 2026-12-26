@@ -1,8 +1,6 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 
-use prsocial_contracts::{
-    AllowedScheme, HostRule, NetworkPolicy, RuntimeError, RuntimeErrorKind,
-};
+use prsocial_contracts::{NetworkPolicy, NetworkScheme, RuntimeError};
 use url::{Host, Url};
 
 #[derive(Clone, Debug)]
@@ -17,117 +15,157 @@ pub(crate) fn validate_http_url(
     raw: &str,
     policy: &NetworkPolicy,
 ) -> Result<ApprovedTarget, RuntimeError> {
-    validate_url(raw, policy, &[AllowedScheme::Http, AllowedScheme::Https])
-}
-
-#[allow(dead_code)]
-pub(crate) fn validate_browser_url(
-    raw: &str,
-    policy: &NetworkPolicy,
-) -> Result<ApprovedTarget, RuntimeError> {
-    validate_url(
-        raw,
-        policy,
-        &[
-            AllowedScheme::Http,
-            AllowedScheme::Https,
-            AllowedScheme::Ws,
-            AllowedScheme::Wss,
-        ],
-    )
-}
-
-fn validate_url(
-    raw: &str,
-    policy: &NetworkPolicy,
-    accepted: &[AllowedScheme],
-) -> Result<ApprovedTarget, RuntimeError> {
-    let url = Url::parse(raw).map_err(|_| invalid_input("invalid URL"))?;
+    let url = Url::parse(raw).map_err(|_| RuntimeError::invalid("url", "invalid URL"))?;
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(policy_denied("URL credentials are not allowed"));
+        return Err(RuntimeError::invalid(
+            "url",
+            "URL credentials are not allowed",
+        ));
     }
     let scheme = match url.scheme() {
-        "http" => AllowedScheme::Http,
-        "https" => AllowedScheme::Https,
-        "ws" => AllowedScheme::Ws,
-        "wss" => AllowedScheme::Wss,
-        _ => return Err(policy_denied("URL scheme is not permitted")),
+        "http" => NetworkScheme::Http,
+        "https" => NetworkScheme::Https,
+        _ => {
+            return Err(RuntimeError::policy(
+                "network-scheme",
+                "URL scheme is not permitted",
+            ));
+        }
     };
-    if !accepted.contains(&scheme) || !policy.allowed_schemes().contains(&scheme) {
-        return Err(policy_denied("URL scheme is not permitted"));
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| RuntimeError::policy("network-port", "URL port is not permitted"))?;
+    let host = normalized_host(&url)
+        .ok_or_else(|| RuntimeError::invalid("url", "invalid URL host"))?;
+    if !policy.allows_endpoint(scheme, &host, port) {
+        return Err(RuntimeError::policy(
+            "network-policy",
+            "destination is not permitted by network policy",
+        ));
     }
-
-    let port = match url.port_or_known_default() {
-        Some(port) => port,
-        None => match url.scheme() {
-            "http" | "ws" => 80,
-            "https" | "wss" => 443,
-            _ => return Err(policy_denied("URL port is not permitted")),
-        },
-    };
-    if !policy.allowed_ports().contains(&port) {
-        return Err(policy_denied("URL port is not permitted"));
-    }
-
-    let host = normalized_host(&url).ok_or_else(|| invalid_input("invalid URL host"))?;
-    let allow_private_network = host_allowed(&host, policy)?;
     Ok(ApprovedTarget {
         url,
         host,
         port,
-        allow_private_network,
+        allow_private_network: policy.allow_private_addresses,
     })
 }
 
-pub(crate) fn host_allowed(host: &str, policy: &NetworkPolicy) -> Result<bool, RuntimeError> {
-    if host.is_empty() {
-        return Err(invalid_input("empty host"));
+/// Browser WebSocket URLs are mapped to the corresponding HTTP scheme for
+/// endpoint policy checks, then the host/port/IP are validated identically.
+pub(crate) fn validate_browser_url(
+    raw: &str,
+    policy: &NetworkPolicy,
+) -> Result<ApprovedTarget, RuntimeError> {
+    let url = Url::parse(raw).map_err(|_| RuntimeError::invalid("url", "invalid URL"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(RuntimeError::invalid(
+            "url",
+            "URL credentials are not allowed",
+        ));
     }
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-
-    let mut exact: Option<&HostRule> = None;
-    let mut wildcard: Option<(&HostRule, usize)> = None;
-    for rule in policy.host_rules() {
-        let rule_host = rule.host.trim_end_matches('.').to_ascii_lowercase();
-        if let Some(suffix) = rule_host.strip_prefix("*.") {
-            if !suffix.is_empty()
-                && host.len() > suffix.len() + 1
-                && host.ends_with(suffix)
-                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
-                && wildcard.is_none_or(|(_, len)| suffix.len() > len)
-            {
-                wildcard = Some((rule, suffix.len()));
-            }
-        } else if host == rule_host {
-            exact = Some(rule);
-            break;
+    let (scheme, mapped) = match url.scheme() {
+        "http" => (NetworkScheme::Http, "http"),
+        "https" => (NetworkScheme::Https, "https"),
+        "ws" => (NetworkScheme::Http, "ws"),
+        "wss" => (NetworkScheme::Https, "wss"),
+        _ => {
+            return Err(RuntimeError::policy(
+                "network-scheme",
+                "URL scheme is not permitted",
+            ));
         }
+    };
+    let port = url.port_or_known_default().unwrap_or(match mapped {
+        "http" | "ws" => 80,
+        _ => 443,
+    });
+    let host = normalized_host(&url)
+        .ok_or_else(|| RuntimeError::invalid("url", "invalid URL host"))?;
+    if !policy.allows_endpoint(scheme, &host, port) {
+        return Err(RuntimeError::policy(
+            "network-policy",
+            "destination is not permitted by network policy",
+        ));
     }
-    if let Some(rule) = exact.or_else(|| wildcard.map(|(rule, _)| rule)) {
-        return Ok(rule.allow_private_network);
+    Ok(ApprovedTarget {
+        url,
+        host,
+        port,
+        allow_private_network: policy.allow_private_addresses,
+    })
+}
+
+/// CONNECT has no URL scheme; accept when either TLS-bearing scheme is enabled
+/// and the host/port/private-address policy allows the destination.
+pub(crate) fn validate_connect_target(
+    host: &str,
+    port: u16,
+    policy: &NetworkPolicy,
+) -> Result<bool, RuntimeError> {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(RuntimeError::invalid("url", "empty host"));
     }
-    if policy.default_allow_public() {
-        Ok(false)
-    } else {
-        Err(policy_denied("host is not permitted by network policy"))
+    let scheme_allowed = policy.allows_scheme(NetworkScheme::Https);
+    if !scheme_allowed || !policy.allows_port(port) || !policy.allows_host(&host) {
+        return Err(RuntimeError::policy(
+            "network-policy",
+            "CONNECT destination is not permitted by network policy",
+        ));
+    }
+    Ok(policy.allow_private_addresses)
+}
+
+pub(crate) fn validate_ip(ip: IpAddr, allow_private_network: bool) -> Result<(), RuntimeError> {
+    match classify_ip(ip) {
+        IpClass::Public => Ok(()),
+        IpClass::Private => {
+            if allow_private_network {
+                Ok(())
+            } else {
+                Err(RuntimeError::policy(
+                    "private-address",
+                    "resolved destination is private or special",
+                ))
+            }
+        }
+        IpClass::NeverAllowed => Err(RuntimeError::policy(
+            "reserved-address",
+            "resolved destination is not permitted",
+        )),
     }
 }
 
-pub(crate) fn validate_ip(
-    ip: IpAddr,
+pub(crate) fn resolve_validated(
+    host: &str,
+    port: u16,
     allow_private_network: bool,
-) -> Result<bool, RuntimeError> {
-    match classify_ip(ip) {
-        IpClass::Public => Ok(true),
-        IpClass::Private => {
-            if allow_private_network {
-                Ok(false)
-            } else {
-                Err(policy_denied("resolved destination is private or special"))
-            }
-        }
-        IpClass::NeverAllowed => Err(policy_denied("resolved destination is not permitted")),
+) -> Result<Vec<SocketAddr>, RuntimeError> {
+    let raw: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        (host, port)
+            .to_socket_addrs()
+            .map_err(|_| RuntimeError::transport("dns", "host could not be resolved"))?
+            .collect()
+    };
+    if raw.is_empty() {
+        return Err(RuntimeError::transport("dns", "host could not be resolved"));
     }
+    let mut allowed = Vec::new();
+    for addr in raw {
+        if validate_ip(addr.ip(), allow_private_network).is_ok() {
+            allowed.push(addr);
+        }
+    }
+    if allowed.is_empty() {
+        return Err(RuntimeError::policy(
+            "private-address",
+            "resolved destination is private or not permitted",
+        ));
+    }
+    Ok(allowed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,7 +186,11 @@ fn classify_v4(ip: Ipv4Addr) -> IpClass {
     let octets = ip.octets();
     let value = u32::from(ip);
     let in_range = |network: [u8; 4], prefix: u32| -> bool {
-        let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+        let mask = if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix)
+        };
         (value & mask) == (u32::from(Ipv4Addr::from(network)) & mask)
     };
 
@@ -189,7 +231,8 @@ fn classify_v6(ip: Ipv6Addr) -> IpClass {
     let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
     let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
     let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
-    let is_unspecified_range = segments[0] == 0 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0;
+    let is_unspecified_range =
+        segments[0] == 0 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0;
     if is_unique_local || is_link_local || is_documentation || is_unspecified_range {
         return IpClass::Private;
     }
@@ -204,25 +247,22 @@ fn normalized_host(url: &Url) -> Option<String> {
     }
 }
 
-pub(crate) fn policy_denied(message: impl Into<String>) -> RuntimeError {
-    RuntimeError::new(RuntimeErrorKind::PolicyDenied, message, false)
-}
-
-pub(crate) fn invalid_input(message: impl Into<String>) -> RuntimeError {
-    RuntimeError::new(RuntimeErrorKind::InvalidInput, message, false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prsocial_contracts::{HostRule, NetworkPolicy};
+    use std::collections::BTreeSet;
 
-    fn policy(rules: Vec<HostRule>, public: bool, ports: Vec<u16>) -> NetworkPolicy {
-        NetworkPolicy::new(
-            vec![AllowedScheme::Http, AllowedScheme::Https],
-            ports,
-            rules,
-            public,
-        )
+    fn policy(host: &str, private: bool, ports: &[u16]) -> NetworkPolicy {
+        NetworkPolicy {
+            schemes: BTreeSet::from([NetworkScheme::Http, NetworkScheme::Https]),
+            allowed_hosts: vec![HostRule::new(host, false).unwrap()],
+            allowed_ports: ports.iter().copied().collect(),
+            max_redirects: 5,
+            max_response_bytes: 1024,
+            default_allow_public: false,
+            allow_private_addresses: private,
+        }
     }
 
     #[test]
@@ -232,15 +272,8 @@ mod tests {
     }
 
     #[test]
-    fn host_and_scheme_and_port_are_enforced() {
-        let p = policy(
-            vec![HostRule {
-                host: "example.com".into(),
-                allow_private_network: false,
-            }],
-            false,
-            vec![443],
-        );
+    fn host_scheme_and_port_are_enforced() {
+        let p = policy("example.com", false, &[443]);
         assert!(validate_http_url("https://example.com/", &p).is_ok());
         assert!(validate_http_url("http://example.com/", &p).is_err());
         assert!(validate_http_url("https://example.com:8443/", &p).is_err());
@@ -248,29 +281,8 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_matches_subdomain_not_apex() {
-        let p = policy(
-            vec![HostRule {
-                host: "*.example.com".into(),
-                allow_private_network: false,
-            }],
-            false,
-            vec![443],
-        );
-        assert!(validate_http_url("https://api.example.com/", &p).is_ok());
-        assert!(validate_http_url("https://example.com/", &p).is_err());
-    }
-
-    #[test]
-    fn private_network_requires_explicit_rule() {
-        let p = policy(
-            vec![HostRule {
-                host: "localhost".into(),
-                allow_private_network: true,
-            }],
-            false,
-            vec![80],
-        );
+    fn private_network_requires_explicit_policy_flag() {
+        let p = policy("localhost", true, &[80]);
         let target = validate_http_url("http://localhost:80/", &p).unwrap();
         assert!(target.allow_private_network);
         assert!(validate_ip("127.0.0.1".parse().unwrap(), true).is_ok());
@@ -280,14 +292,7 @@ mod tests {
 
     #[test]
     fn credentials_in_url_are_rejected() {
-        let p = policy(
-            vec![HostRule {
-                host: "example.com".into(),
-                allow_private_network: false,
-            }],
-            false,
-            vec![443],
-        );
+        let p = policy("example.com", false, &[443]);
         assert!(validate_http_url("https://user:pass@example.com/", &p).is_err());
     }
 }

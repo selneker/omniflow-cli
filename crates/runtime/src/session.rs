@@ -1,42 +1,31 @@
 use std::io::Cursor;
 
 use cookie_store::CookieStore;
-use prsocial_contracts::{RuntimeError, RuntimeErrorKind, SessionInput, SessionSnapshot};
-
-pub(crate) const SESSION_SNAPSHOT_VERSION: u16 = 1;
+use prsocial_contracts::{RuntimeError, SessionSnapshot};
 
 /// Runtime-owned in-memory cookie store. Core persists the opaque snapshot.
 pub(crate) struct CookieSession {
     store: CookieStore,
-    persist: bool,
 }
 
 impl CookieSession {
-    pub(crate) fn load(input: &SessionInput) -> Result<Self, RuntimeError> {
-        if input.account.is_none() {
-            return Ok(Self {
-                store: CookieStore::new(),
-                persist: false,
-            });
+    pub(crate) fn new() -> Self {
+        Self {
+            store: CookieStore::new(),
         }
-        let store = match input.snapshot.as_ref() {
-            None => CookieStore::new(),
-            Some(snapshot) => {
-                if snapshot.version() != SESSION_SNAPSHOT_VERSION {
-                    return Err(session_error("unsupported session snapshot version"));
-                }
-                if snapshot.as_bytes().is_empty() {
-                    CookieStore::new()
-                } else {
-                    cookie_store::serde::json::load_all(Cursor::new(snapshot.as_bytes()))
-                        .map_err(|_| session_error("stored session snapshot is invalid"))?
-                }
-            }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn from_snapshot(snapshot: Option<&SessionSnapshot>) -> Result<Self, RuntimeError> {
+        let Some(snapshot) = snapshot else {
+            return Ok(Self::new());
         };
-        Ok(Self {
-            store,
-            persist: true,
-        })
+        if snapshot.as_bytes().is_empty() {
+            return Ok(Self::new());
+        }
+        let store = cookie_store::serde::json::load_all(Cursor::new(snapshot.as_bytes()))
+            .map_err(|_| RuntimeError::protocol("session-snapshot", "stored session snapshot is invalid"))?;
+        Ok(Self { store })
     }
 
     pub(crate) fn store_response_cookies(&mut self, url: &url::Url, set_cookie: &str) {
@@ -57,18 +46,13 @@ impl CookieSession {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> Result<Option<SessionSnapshot>, RuntimeError> {
-        if !self.persist {
-            return Ok(None);
-        }
+    #[allow(dead_code)]
+    pub(crate) fn snapshot(&self) -> Result<SessionSnapshot, RuntimeError> {
         let mut bytes = Vec::new();
         cookie_store::serde::json::save_incl_expired_and_nonpersistent(&self.store, &mut bytes)
-            .map_err(|_| session_error("could not serialize session snapshot"))?;
-        let snapshot = SessionSnapshot::from_parts(SESSION_SNAPSHOT_VERSION, bytes)?;
-        Ok(Some(snapshot))
+            .map_err(|_| {
+                RuntimeError::protocol("session-snapshot", "could not serialize session snapshot")
+            })?;
+        SessionSnapshot::from_bytes(bytes)
     }
-}
-
-fn session_error(message: &'static str) -> RuntimeError {
-    RuntimeError::new(RuntimeErrorKind::SessionInvalid, message, false)
 }

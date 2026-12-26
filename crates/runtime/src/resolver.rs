@@ -86,7 +86,7 @@ impl Resolver for ValidatingResolver {
         let mut rejected = false;
         for addr in raw_addrs {
             match policy::validate_ip(addr.ip(), target.allow_private_network) {
-                Ok(_) => {
+                Ok(()) => {
                     if result.len() < 16 {
                         result.push(addr);
                     }

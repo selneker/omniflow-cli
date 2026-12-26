@@ -3,12 +3,11 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use prsocial_contracts::{
-    ExecContext, HttpRequest, HttpResponse, HttpResult, RuntimeError, RuntimeErrorKind,
-    StepEffect,
+    ExecContext, Header, HttpRequest, HttpResponse, RuntimeError, SecretBytes, SecretString,
 };
 use ureq::config::Config;
 use ureq::http::Request;
@@ -18,11 +17,12 @@ use ureq::{Agent, Error as UreqError};
 
 use crate::policy;
 use crate::resolver::ValidatingResolver;
-use crate::session;
+use crate::session::CookieSession;
 
 const MAX_CA_BUNDLE_BYTES: u64 = 1024 * 1024;
 const BODY_CHUNK: usize = 16 * 1024;
 const MAX_REDIRECTS_HARD_CAP: u8 = 20;
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct HttpClient {
     root_certs: RootCerts,
@@ -39,27 +39,32 @@ impl HttpClient {
 
     pub(crate) fn send(
         &self,
-        request: HttpRequest,
-        session_input: prsocial_contracts::SessionInput,
         ctx: &ExecContext,
-    ) -> Result<HttpResult, RuntimeError> {
-        check_control(ctx)?;
-        let method = request.method.trim().to_ascii_uppercase();
-        if method.is_empty() {
-            return Err(invalid("HTTP method is empty"));
-        }
-        let mut current_url = policy::validate_http_url(&request.url, &ctx.policy)?.url;
-        let mut method = method;
-        let mut headers = request.headers;
-        let mut body = request.body;
+        request: HttpRequest,
+    ) -> Result<HttpResponse, RuntimeError> {
+        ctx.check()?;
+        ctx.network.validate()?;
+        let mut method = request.method.as_str().to_owned();
+        let mut current_url =
+            policy::validate_http_url(&request.url, &ctx.network)?.url;
+        let mut headers: Vec<(String, String)> = request
+            .headers
+            .iter()
+            .map(|header| (header.name.clone(), header.value.expose_secret().to_owned()))
+            .collect();
+        let mut body = request
+            .body
+            .as_ref()
+            .map(|body: &SecretBytes| body.expose_secret().to_vec())
+            .unwrap_or_default();
         let mut redirects: u8 = 0;
-        let max_redirects = ctx.limits.max_redirects.min(MAX_REDIRECTS_HARD_CAP);
-        let (agent, denied) = self.build_agent(ctx, &request.timeout)?;
-        let mut cookie_session = session::CookieSession::load(&session_input)?;
+        let max_redirects = ctx.network.max_redirects.min(MAX_REDIRECTS_HARD_CAP);
+        let (agent, denied) = self.build_agent(ctx)?;
+        let mut cookies = CookieSession::new();
 
         loop {
-            check_control(ctx)?;
-            let target = policy::validate_http_url(current_url.as_str(), &ctx.policy)?;
+            ctx.check()?;
+            let target = policy::validate_http_url(current_url.as_str(), &ctx.network)?;
             current_url = target.url;
 
             let mut builder = Request::builder()
@@ -75,7 +80,7 @@ impl HttpClient {
                 .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
                 .map(|(_, value)| value.clone())
                 .collect();
-            if let Some(jar_cookie) = cookie_session.cookie_header(&current_url) {
+            if let Some(jar_cookie) = cookies.cookie_header(&current_url) {
                 cookie_values.push(jar_cookie);
             }
             if !cookie_values.is_empty() {
@@ -83,50 +88,37 @@ impl HttpClient {
             }
             let req = builder
                 .body(body.clone())
-                .map_err(|_| invalid("invalid HTTP request"))?;
+                .map_err(|_| RuntimeError::invalid("http-request", "invalid HTTP request"))?;
 
-            let watcher = RequestWatcher::start(agent.clone(), ctx);
-            let response_result = agent.run(req);
-            let response = match response_result {
-                Ok(response) => response,
-                Err(error) => {
-                    drop(watcher);
-                    return Err(map_ureq_error(error, &denied, ctx));
-                }
-            };
-
-            let status = response.status().as_u16();
-            for value in response.headers().get_all("set-cookie").iter() {
+            let hop = execute_hop(&agent, req, ctx, &denied)?;
+            let status = hop.status;
+            for value in hop.headers.get_all("set-cookie").iter() {
                 if let Ok(value) = value.to_str() {
-                    cookie_session.store_response_cookies(&current_url, value);
+                    cookies.store_response_cookies(&current_url, value);
                 }
             }
-            let response_headers = collect_headers(response.headers());
-            let location = response
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
+            let response_headers = collect_headers(&hop.headers);
+            let location = hop.location;
 
             if let Some(location) = location.filter(|_| is_redirect(status)) {
-                drop(watcher);
                 if redirects >= max_redirects {
-                    return Err(RuntimeError::new(
-                        RuntimeErrorKind::Network,
+                    return Err(RuntimeError::transport(
+                        "too-many-redirects",
                         "too many redirects",
-                        false,
                     ));
                 }
                 redirects += 1;
                 let next_url = current_url
                     .join(&location)
-                    .map_err(|_| invalid("invalid redirect location"))?;
-                let next_target = policy::validate_http_url(next_url.as_str(), &ctx.policy)?;
+                    .map_err(|_| RuntimeError::invalid("redirect", "invalid redirect location"))?;
+                let next_target = policy::validate_http_url(next_url.as_str(), &ctx.network)?;
                 let host_changed = !same_host(&current_url, &next_target.url);
                 if host_changed {
                     headers.retain(|(name, _)| !is_sensitive_header(name));
                 }
-                if status == 303 || ((status == 301 || status == 302) && method != "GET" && method != "HEAD") {
+                if status == 303
+                    || ((status == 301 || status == 302) && method != "GET" && method != "HEAD")
+                {
                     method = "GET".to_owned();
                     body.clear();
                     headers.retain(|(name, _)| {
@@ -139,58 +131,21 @@ impl HttpClient {
                 continue;
             }
 
-            let max_body = usize::try_from(ctx.limits.max_response_bytes).unwrap_or(usize::MAX);
-            let (_, response_body) = response.into_parts();
-            let mut reader = response_body.into_reader();
-            let mut bytes = Vec::new();
-            let mut buf = [0u8; BODY_CHUNK];
-            loop {
-                check_control(ctx)?;
-                let read = reader
-                    .read(&mut buf)
-                    .map_err(|error| map_io_error(error, &denied, ctx))?;
-                if read == 0 {
-                    break;
-                }
-                if bytes.len().saturating_add(read) > max_body {
-                    drop(watcher);
-                    return Err(RuntimeError::new(
-                        RuntimeErrorKind::BodyTooLarge,
-                        "response body exceeds configured limit",
-                        false,
-                    ));
-                }
-                bytes.extend_from_slice(&buf[..read]);
-            }
-            drop(watcher);
-
-            let session_out = cookie_session.snapshot()?;
-            return Ok(HttpResult {
-                response: HttpResponse {
-                    status,
-                    final_url: current_url.to_string(),
-                    headers: response_headers,
-                    body: bytes,
-                },
-                session: session_out,
+            return Ok(HttpResponse {
+                status,
+                final_url: current_url.to_string(),
+                headers: response_headers,
+                body: hop.body,
             });
         }
     }
 
-    fn build_agent(
-        &self,
-        ctx: &ExecContext,
-        request_timeout: &Option<Duration>,
-    ) -> Result<(Agent, Arc<AtomicBool>), RuntimeError> {
-        let remaining = remaining_deadline(ctx)?;
-        let request_timeout = request_timeout
-            .unwrap_or(ctx.limits.request_timeout)
-            .min(ctx.limits.request_timeout)
-            .min(remaining);
-        if request_timeout.is_zero() {
-            return Err(deadline_error());
+    fn build_agent(&self, ctx: &ExecContext) -> Result<(Agent, Arc<AtomicBool>), RuntimeError> {
+        let remaining = ctx.remaining();
+        if remaining.is_zero() {
+            return Err(RuntimeError::DeadlineExceeded);
         }
-        let connect_timeout = ctx.limits.connect_timeout.min(remaining).min(request_timeout);
+        let connect_timeout = DEFAULT_CONNECT_TIMEOUT.min(remaining);
 
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -206,20 +161,20 @@ impl HttpClient {
             .http_status_as_error(false)
             .proxy(None)
             .max_redirects(0)
-            .timeout_global(Some(request_timeout))
-            .timeout_per_call(Some(request_timeout))
+            .timeout_global(Some(remaining))
+            .timeout_per_call(Some(remaining))
             .timeout_resolve(Some(connect_timeout))
             .timeout_connect(Some(connect_timeout))
-            .timeout_send_request(Some(request_timeout))
-            .timeout_send_body(Some(request_timeout))
-            .timeout_recv_response(Some(request_timeout))
-            .timeout_recv_body(Some(request_timeout))
-            .timeout_per_read(Some(request_timeout))
-            .timeout_per_write(Some(request_timeout))
+            .timeout_send_request(Some(remaining))
+            .timeout_send_body(Some(remaining))
+            .timeout_recv_response(Some(remaining))
+            .timeout_recv_body(Some(remaining))
+            .timeout_per_read(Some(remaining))
+            .timeout_per_write(Some(remaining))
             .tls_config(tls)
             .build();
 
-        let (resolver, denied) = ValidatingResolver::new(ctx.policy.clone());
+        let (resolver, denied) = ValidatingResolver::new(ctx.network.clone());
         let connector = ()
             .chain(TcpConnector::default())
             .chain(RustlsConnector::default());
@@ -229,39 +184,34 @@ impl HttpClient {
 }
 
 fn load_ca_bundle(path: &Path) -> Result<Vec<Certificate<'static>>, RuntimeError> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|_| invalid("could not read CA bundle"))?;
+    let metadata =
+        std::fs::metadata(path).map_err(|_| RuntimeError::invalid("ca-bundle", "could not read CA bundle"))?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_CA_BUNDLE_BYTES {
-        return Err(invalid("CA bundle is not a valid file"));
+        return Err(RuntimeError::invalid("ca-bundle", "CA bundle is not a valid file"));
     }
-    let file = File::open(path).map_err(|_| invalid("could not open CA bundle"))?;
+    let file = File::open(path).map_err(|_| RuntimeError::invalid("ca-bundle", "could not open CA bundle"))?;
     let mut reader = BufReader::new(file);
     let mut certs = Vec::new();
     for item in rustls_pemfile::certs(&mut reader) {
-        let der = item.map_err(|_| invalid("CA bundle contains invalid PEM"))?;
+        let der = item.map_err(|_| RuntimeError::invalid("ca-bundle", "CA bundle contains invalid PEM"))?;
         certs.push(Certificate::from_der(der.as_ref()).to_owned());
     }
     if certs.is_empty() {
-        return Err(invalid("CA bundle contains no certificates"));
+        return Err(RuntimeError::invalid("ca-bundle", "CA bundle contains no certificates"));
     }
     Ok(certs)
 }
 
-fn collect_headers(headers: &ureq::http::HeaderMap) -> Vec<(String, String)> {
+fn collect_headers(headers: &ureq::http::HeaderMap) -> Vec<Header> {
     headers
         .iter()
-        .filter(|(name, _)| !is_filtered_response_header(name.as_str()))
         .map(|(name, value)| {
-            (
-                name.as_str().to_owned(),
-                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            Header::new(
+                name.as_str(),
+                SecretString::new(String::from_utf8_lossy(value.as_bytes()).into_owned()),
             )
         })
         .collect()
-}
-
-fn is_filtered_response_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("set-cookie") || name.eq_ignore_ascii_case("set-cookie2")
 }
 
 fn is_sensitive_header(name: &str) -> bool {
@@ -278,131 +228,109 @@ fn same_host(a: &url::Url, b: &url::Url) -> bool {
     a.host_str().map(str::to_ascii_lowercase) == b.host_str().map(str::to_ascii_lowercase)
 }
 
-struct RequestWatcher {
-    done: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+struct HopOutcome {
+    status: u16,
+    headers: ureq::http::HeaderMap,
+    location: Option<String>,
+    body: Vec<u8>,
 }
 
-impl RequestWatcher {
-    fn start(agent: Agent, ctx: &ExecContext) -> Self {
-        let done = Arc::new(AtomicBool::new(false));
-        let thread_done = Arc::clone(&done);
-        let cancel = ctx.cancel.clone();
-        let deadline = ctx.deadline;
-        let handle = thread::spawn(move || {
-            loop {
-                if thread_done.load(Ordering::Acquire) {
+fn execute_hop(
+    agent: &Agent,
+    req: Request<Vec<u8>>,
+    ctx: &ExecContext,
+    denied: &AtomicBool,
+) -> Result<HopOutcome, RuntimeError> {
+    let done = Arc::new(AtomicBool::new(false));
+    let thread_done = Arc::clone(&done);
+    let watch_agent = agent.clone();
+    let deadline = ctx.deadline;
+    thread::scope(|scope| {
+        let handle = scope.spawn(move || {
+            while !thread_done.load(Ordering::Acquire) {
+                if Instant::now() >= deadline || ctx.is_cancelled() {
+                    watch_agent.shutdown();
                     return;
                 }
-                let now = Instant::now();
-                if now >= deadline || cancel.is_cancelled() {
-                    agent.shutdown();
-                    return;
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                let wait = remaining.min(Duration::from_millis(20));
-                if cancel.wait_timeout(wait) {
-                    agent.shutdown();
-                    return;
-                }
+                thread::sleep(Duration::from_millis(20));
             }
         });
-        Self {
-            done,
-            handle: Some(handle),
-        }
-    }
-}
-
-impl Drop for RequestWatcher {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn remaining_deadline(ctx: &ExecContext) -> Result<Duration, RuntimeError> {
-    let now = Instant::now();
-    if now >= ctx.deadline {
-        return Err(deadline_error());
-    }
-    Ok(ctx.deadline.saturating_duration_since(now))
-}
-
-fn check_control(ctx: &ExecContext) -> Result<(), RuntimeError> {
-    if ctx.cancel.is_cancelled() {
-        return Err(RuntimeError::new(
-            RuntimeErrorKind::Cancelled,
-            "operation cancelled",
-            false,
-        ));
-    }
-    if Instant::now() >= ctx.deadline {
-        return Err(deadline_error());
-    }
-    Ok(())
-}
-
-fn deadline_error() -> RuntimeError {
-    RuntimeError::new(
-        RuntimeErrorKind::DeadlineExceeded,
-        "step deadline exceeded",
-        false,
-    )
-}
-
-fn retryable(ctx: &ExecContext) -> bool {
-    ctx.effect == StepEffect::ReadOnly
+        let outcome = (|| -> Result<HopOutcome, RuntimeError> {
+            let response = agent
+                .run(req)
+                .map_err(|error| map_ureq_error(error, denied, ctx))?;
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let location = headers
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let redirect = location.is_some() && is_redirect(status);
+            let body = if redirect {
+                Vec::new()
+            } else {
+                let max_body =
+                    usize::try_from(ctx.network.max_response_bytes).unwrap_or(usize::MAX);
+                let (_, response_body) = response.into_parts();
+                let mut reader = response_body.into_reader();
+                let mut bytes = Vec::new();
+                let mut buf = [0u8; BODY_CHUNK];
+                loop {
+                    ctx.check()?;
+                    let read = reader
+                        .read(&mut buf)
+                        .map_err(|error| map_io_error(error, denied, ctx))?;
+                    if read == 0 {
+                        break;
+                    }
+                    if bytes.len().saturating_add(read) > max_body {
+                        return Err(RuntimeError::TooLarge);
+                    }
+                    bytes.extend_from_slice(&buf[..read]);
+                }
+                bytes
+            };
+            Ok(HopOutcome {
+                status,
+                headers,
+                location,
+                body,
+            })
+        })();
+        done.store(true, Ordering::Release);
+        let _ = handle.join();
+        outcome
+    })
 }
 
 fn map_ureq_error(error: UreqError, denied: &AtomicBool, ctx: &ExecContext) -> RuntimeError {
-    if ctx.cancel.is_cancelled() {
-        return RuntimeError::new(RuntimeErrorKind::Cancelled, "operation cancelled", false);
-    }
-    if Instant::now() >= ctx.deadline {
-        return deadline_error();
+    if let Err(stop) = ctx.check() {
+        return stop;
     }
     if denied.load(Ordering::Acquire) {
-        return RuntimeError::new(
-            RuntimeErrorKind::PolicyDenied,
+        return RuntimeError::policy(
+            "network-policy",
             "destination not permitted by network policy",
-            false,
         );
     }
     match error {
-        UreqError::Timeout(_) => RuntimeError::new(
-            RuntimeErrorKind::Timeout,
-            "HTTP request timed out",
-            retryable(ctx),
-        ),
+        UreqError::Timeout(_) => RuntimeError::transport("timeout", "HTTP request timed out"),
         UreqError::Tls(_)
         | UreqError::Rustls(_)
         | UreqError::Pem(_)
-        | UreqError::TlsRequired => RuntimeError::new(
-            RuntimeErrorKind::Tls,
-            "TLS verification or handshake failed",
-            false,
-        ),
-        UreqError::BodyExceedsLimit(_) => RuntimeError::new(
-            RuntimeErrorKind::BodyTooLarge,
-            "response body exceeds configured limit",
-            false,
-        ),
-        UreqError::BadUri(_) | UreqError::Http(_) => {
-            RuntimeError::new(RuntimeErrorKind::InvalidInput, "invalid HTTP request", false)
+        | UreqError::TlsRequired => {
+            RuntimeError::transport("tls", "TLS verification or handshake failed")
         }
-        UreqError::HostNotFound => RuntimeError::new(
-            RuntimeErrorKind::Network,
-            "host could not be resolved",
-            retryable(ctx),
-        ),
-        UreqError::Io(error) if is_tls_io_error(&error) => RuntimeError::new(
-            RuntimeErrorKind::Tls,
-            "TLS verification or handshake failed",
-            false,
-        ),
+        UreqError::BodyExceedsLimit(_) => RuntimeError::TooLarge,
+        UreqError::BadUri(_) | UreqError::Http(_) => {
+            RuntimeError::invalid("http-request", "invalid HTTP request")
+        }
+        UreqError::HostNotFound => {
+            RuntimeError::transport("dns", "host could not be resolved")
+        }
+        UreqError::Io(error) if is_tls_io_error(&error) => {
+            RuntimeError::transport("tls", "TLS verification or handshake failed")
+        }
         UreqError::Io(_)
         | UreqError::ConnectionFailed
         | UreqError::Protocol(_)
@@ -412,16 +340,10 @@ fn map_ureq_error(error: UreqError, denied: &AtomicBool, ctx: &ExecContext) -> R
         | UreqError::RedirectFailed
         | UreqError::TooManyRedirects
         | UreqError::InvalidProxyUrl
-        | UreqError::ConnectProxyFailed(_) => RuntimeError::new(
-            RuntimeErrorKind::Network,
-            "HTTP request failed",
-            retryable(ctx),
-        ),
-        _ => RuntimeError::new(
-            RuntimeErrorKind::Internal,
-            "HTTP request failed",
-            false,
-        ),
+        | UreqError::ConnectProxyFailed(_) => {
+            RuntimeError::transport("http", "HTTP request failed")
+        }
+        _ => RuntimeError::internal("http", "HTTP request failed"),
     }
 }
 
@@ -432,70 +354,58 @@ fn is_tls_io_error(error: &std::io::Error) -> bool {
 }
 
 fn map_io_error(error: std::io::Error, denied: &AtomicBool, ctx: &ExecContext) -> RuntimeError {
-    if ctx.cancel.is_cancelled() {
-        return RuntimeError::new(RuntimeErrorKind::Cancelled, "operation cancelled", false);
-    }
-    if Instant::now() >= ctx.deadline {
-        return deadline_error();
+    if let Err(stop) = ctx.check() {
+        return stop;
     }
     if denied.load(Ordering::Acquire) || error.kind() == std::io::ErrorKind::PermissionDenied {
-        return RuntimeError::new(
-            RuntimeErrorKind::PolicyDenied,
+        return RuntimeError::policy(
+            "network-policy",
             "destination not permitted by network policy",
-            false,
         );
     }
     if error.kind() == std::io::ErrorKind::TimedOut {
-        return RuntimeError::new(
-            RuntimeErrorKind::Timeout,
-            "HTTP request timed out",
-            retryable(ctx),
-        );
+        return RuntimeError::transport("timeout", "HTTP request timed out");
     }
-    RuntimeError::new(
-        RuntimeErrorKind::Network,
-        "HTTP response read failed",
-        retryable(ctx),
-    )
-}
-
-fn invalid(message: &'static str) -> RuntimeError {
-    RuntimeError::new(RuntimeErrorKind::InvalidInput, message, false)
+    RuntimeError::transport("http", "HTTP response read failed")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use prsocial_contracts::{
-        AllowedScheme, ArtifactPolicy, ExecutionId, HostRule, NetworkPolicy, RuntimeLimits,
-        SessionInput, StepEffect,
+        ArtifactPolicy, CancelSignal, ExecContext, HttpMethod, HttpRequest, NetworkPolicy,
+        NetworkScheme, RuntimeLimits, SecretString,
     };
+    use std::collections::BTreeSet;
     use std::io::Write as _;
     use std::net::TcpListener;
-    use std::time::Duration;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
 
-    fn test_context(policy: NetworkPolicy, _port: u16) -> ExecContext {
-        ExecContext {
-            execution_id: ExecutionId("exec-1".into()),
-            effect: StepEffect::ReadOnly,
+    fn test_context(policy: NetworkPolicy) -> (ExecContext, Arc<AtomicBool>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let check_flag = Arc::clone(&flag);
+        let ctx = ExecContext::new(
+            Instant::now() + Duration::from_secs(5),
             policy,
-            limits: RuntimeLimits::default(),
-            artifacts: ArtifactPolicy::execution_scoped(std::env::temp_dir()),
-            deadline: Instant::now() + Duration::from_secs(5),
-            cancel: prsocial_contracts::CancelSignal::new(),
-        }
+            ArtifactPolicy::new(std::env::temp_dir()).unwrap(),
+            RuntimeLimits::default(),
+            CancelSignal::new(move || check_flag.load(Ordering::Acquire)),
+        );
+        (ctx, flag)
     }
 
     fn loopback_policy(ports: &[u16]) -> NetworkPolicy {
-        NetworkPolicy::new(
-            vec![AllowedScheme::Http],
-            ports.to_vec(),
-            vec![HostRule {
-                host: "127.0.0.1".into(),
-                allow_private_network: true,
-            }],
-            false,
-        )
+        NetworkPolicy {
+            schemes: BTreeSet::from([NetworkScheme::Http]),
+            allowed_ports: ports.iter().copied().collect(),
+            allowed_hosts: vec![prsocial_contracts::HostRule::new("127.0.0.1", false).unwrap()],
+            max_redirects: 5,
+            max_response_bytes: 1024 * 1024,
+            default_allow_public: false,
+            allow_private_addresses: true,
+        }
     }
 
     fn serve_sequence(responses: Vec<Vec<u8>>) -> (u16, JoinHandle<Vec<String>>) {
@@ -545,84 +455,45 @@ mod tests {
 
     fn get(url: String) -> HttpRequest {
         HttpRequest {
-            method: "GET".into(),
+            method: HttpMethod::Get,
             url,
             headers: Vec::new(),
-            body: Vec::new(),
-            timeout: None,
-        }
-    }
-
-    fn expect_err(result: Result<HttpResult, RuntimeError>) -> RuntimeError {
-        match result {
-            Ok(_) => panic!("expected runtime error"),
-            Err(error) => error,
+            body: None,
         }
     }
 
     #[test]
-    fn http_get_and_cookie_snapshot_roundtrip() {
-        let (port, server) = serve_sequence(vec![
-            response(
-                "200 OK",
-                &[("Set-Cookie", "sid=abc; Path=/; HttpOnly")],
-                "one",
-            ),
-            response("200 OK", &[], "two"),
-        ]);
-        let client = HttpClient::new(None).unwrap();
-        let ctx = test_context(loopback_policy(&[port]), port);
-        let url = format!("http://127.0.0.1:{port}/");
-        let first = client
-            .send(
-                get(url.clone()),
-                SessionInput {
-                    account: Some("acct".into()),
-                    snapshot: None,
-                },
-                &ctx,
-            )
-            .unwrap();
-        assert_eq!(first.response.status, 200);
-        assert_eq!(first.response.body, b"one");
-        assert!(first.response.headers.iter().all(|(n, _)| !n.eq_ignore_ascii_case("set-cookie")));
-        let snapshot = first.session.expect("snapshot");
-        assert!(!snapshot.as_bytes().is_empty());
-        let second = client
-            .send(
-                get(url),
-                SessionInput {
-                    account: Some("acct".into()),
-                    snapshot: Some(snapshot),
-                },
-                &ctx,
-            )
-            .unwrap();
-        assert_eq!(second.response.body, b"two");
-        let requests = server.join().unwrap();
-        assert!(requests[0].starts_with("GET / HTTP/1.1"));
-        assert!(requests[1].to_ascii_lowercase().contains("cookie: sid=abc"));
-    }
-
-    #[test]
-    fn follows_allowed_redirect_and_rejects_disallowed_redirect_before_connect() {
+    fn http_get_and_redirect_cookie_flow() {
         let (target_port, target) = serve_sequence(vec![response("200 OK", &[], "done")]);
         let (first_port, first) = serve_sequence(vec![response(
             "302 Found",
-            &[("Location", &format!("http://127.0.0.1:{target_port}/final"))],
+            &[
+                ("Set-Cookie", "sid=abc; Path=/"),
+                ("Location", &format!("http://127.0.0.1:{target_port}/final")),
+            ],
             "",
         )]);
+        let (ctx, _) = test_context(loopback_policy(&[first_port, target_port]));
         let client = HttpClient::new(None).unwrap();
-        let ctx = test_context(loopback_policy(&[first_port, target_port]), first_port);
         let result = client
-            .send(get(format!("http://127.0.0.1:{first_port}/")), SessionInput::none(), &ctx)
+            .send(&ctx, get(format!("http://127.0.0.1:{first_port}/")))
             .unwrap();
-        assert_eq!(result.response.status, 200);
-        assert_eq!(result.response.final_url, format!("http://127.0.0.1:{target_port}/final"));
-        assert_eq!(result.response.body, b"done");
-        drop(first.join().unwrap());
-        drop(target.join().unwrap());
+        assert_eq!(result.status, 200);
+        assert_eq!(
+            result.final_url,
+            format!("http://127.0.0.1:{target_port}/final")
+        );
+        assert_eq!(result.body, b"done");
+        let requests = first.join().unwrap();
+        drop(requests);
+        let target_requests = target.join().unwrap();
+        assert!(target_requests[0]
+            .to_ascii_lowercase()
+            .contains("cookie: sid=abc"));
+    }
 
+    #[test]
+    fn rejects_disallowed_redirect_before_connect() {
         let blocked_target = TcpListener::bind("127.0.0.1:0").unwrap();
         blocked_target.set_nonblocking(true).unwrap();
         let blocked_port = blocked_target.local_addr().unwrap().port();
@@ -631,13 +502,12 @@ mod tests {
             &[("Location", &format!("http://127.0.0.1:{blocked_port}/blocked"))],
             "",
         )]);
-        let ctx = test_context(loopback_policy(&[redirector_port]), redirector_port);
-        let error = expect_err(client.send(
-            get(format!("http://127.0.0.1:{redirector_port}/")),
-            SessionInput::none(),
-            &ctx,
-        ));
-        assert_eq!(error.kind, RuntimeErrorKind::PolicyDenied);
+        let (ctx, _) = test_context(loopback_policy(&[redirector_port]));
+        let client = HttpClient::new(None).unwrap();
+        let error = client
+            .send(&ctx, get(format!("http://127.0.0.1:{redirector_port}/")))
+            .unwrap_err();
+        assert!(error.is_policy_denied());
         assert!(blocked_target.accept().is_err());
         drop(redirector.join().unwrap());
     }
@@ -645,15 +515,14 @@ mod tests {
     #[test]
     fn enforces_response_size_limit() {
         let (port, server) = serve_sequence(vec![response("200 OK", &[], "0123456789")]);
+        let mut policy = loopback_policy(&[port]);
+        policy.max_response_bytes = 4;
+        let (ctx, _) = test_context(policy);
         let client = HttpClient::new(None).unwrap();
-        let mut ctx = test_context(loopback_policy(&[port]), port);
-        ctx.limits.max_response_bytes = 4;
-        let error = expect_err(client.send(
-            get(format!("http://127.0.0.1:{port}/")),
-            SessionInput::none(),
-            &ctx,
-        ));
-        assert_eq!(error.kind, RuntimeErrorKind::BodyTooLarge);
+        let error = client
+            .send(&ctx, get(format!("http://127.0.0.1:{port}/")))
+            .unwrap_err();
+        assert_eq!(error, RuntimeError::TooLarge);
         drop(server.join().unwrap());
     }
 
@@ -667,16 +536,14 @@ mod tests {
             thread::sleep(Duration::from_millis(500));
             let _ = stream.write_all(&response("200 OK", &[], "late"));
         });
-        let client = HttpClient::new(None).unwrap();
-        let mut ctx = test_context(loopback_policy(&[port]), port);
+        let (mut ctx, _) = test_context(loopback_policy(&[port]));
         ctx.deadline = Instant::now() + Duration::from_millis(80);
+        let client = HttpClient::new(None).unwrap();
         let started = Instant::now();
-        let error = expect_err(client.send(
-            get(format!("http://127.0.0.1:{port}/")),
-            SessionInput::none(),
-            &ctx,
-        ));
-        assert_eq!(error.kind, RuntimeErrorKind::DeadlineExceeded);
+        let error = client
+            .send(&ctx, get(format!("http://127.0.0.1:{port}/")))
+            .unwrap_err();
+        assert_eq!(error, RuntimeError::DeadlineExceeded);
         assert!(started.elapsed() < Duration::from_millis(450));
         drop(server);
 
@@ -688,22 +555,36 @@ mod tests {
             thread::sleep(Duration::from_millis(300));
             let _ = stream.write_all(&response("200 OK", &[], "late"));
         });
-        let ctx = test_context(loopback_policy(&[port]), port);
-        let cancel = ctx.cancel.clone();
+        let (ctx, flag) = test_context(loopback_policy(&[port]));
         let canceller = thread::spawn(move || {
             thread::sleep(Duration::from_millis(50));
-            cancel.cancel();
+            flag.store(true, Ordering::Release);
         });
         let started = Instant::now();
-        let error = expect_err(client.send(
-            get(format!("http://127.0.0.1:{port}/")),
-            SessionInput::none(),
-            &ctx,
-        ));
-        assert_eq!(error.kind, RuntimeErrorKind::Cancelled);
+        let error = client
+            .send(&ctx, get(format!("http://127.0.0.1:{port}/")))
+            .unwrap_err();
+        assert_eq!(error, RuntimeError::Cancelled);
         assert!(started.elapsed() < Duration::from_millis(400));
         canceller.join().unwrap();
         drop(server);
+    }
+
+    #[test]
+    fn request_headers_are_redacted_and_forwarded() {
+        let (port, server) = serve_sequence(vec![response("200 OK", &[], "ok")]);
+        let (ctx, _) = test_context(loopback_policy(&[port]));
+        let client = HttpClient::new(None).unwrap();
+        let request = HttpRequest {
+            method: HttpMethod::Get,
+            url: format!("http://127.0.0.1:{port}/"),
+            headers: vec![Header::new("x-token", SecretString::new("super-secret"))],
+            body: None,
+        };
+        assert!(!format!("{request:?}").contains("super-secret"));
+        client.send(&ctx, request).unwrap();
+        let requests = server.join().unwrap();
+        assert!(requests[0].to_ascii_lowercase().contains("x-token: super-secret"));
     }
 }
 
@@ -711,23 +592,22 @@ mod tests {
 mod tls_tests {
     use super::*;
     use prsocial_contracts::{
-        AllowedScheme, ArtifactPolicy, CancelSignal, ExecutionId, HostRule, NetworkPolicy,
-        RuntimeLimits, SessionInput, StepEffect,
+        ArtifactPolicy, CancelSignal, ExecContext, HostRule, HttpMethod, HttpRequest, NetworkPolicy,
+        NetworkScheme, RuntimeLimits,
     };
+    use std::collections::BTreeSet;
     use std::io::Write as _;
     use std::net::TcpListener;
     use std::sync::Arc;
 
-    fn context(policy: NetworkPolicy, _port: u16) -> ExecContext {
-        ExecContext {
-            execution_id: ExecutionId("exec-tls".into()),
-            effect: StepEffect::ReadOnly,
+    fn context(policy: NetworkPolicy) -> ExecContext {
+        ExecContext::new(
+            Instant::now() + Duration::from_secs(5),
             policy,
-            limits: RuntimeLimits::default(),
-            artifacts: ArtifactPolicy::execution_scoped(std::env::temp_dir()),
-            deadline: Instant::now() + Duration::from_secs(5),
-            cancel: CancelSignal::new(),
-        }
+            ArtifactPolicy::new(std::env::temp_dir()).unwrap(),
+            RuntimeLimits::default(),
+            CancelSignal::never(),
+        )
     }
 
     #[test]
@@ -772,31 +652,29 @@ mod tls_tests {
         });
 
         let client = HttpClient::new(Some(&ca_path)).unwrap();
-        let policy = NetworkPolicy::new(
-            vec![AllowedScheme::Https],
-            vec![port],
-            vec![HostRule {
-                host: "localhost".into(),
-                allow_private_network: true,
-            }],
-            false,
-        );
-        let ctx = context(policy.clone(), port);
+        let policy = NetworkPolicy {
+            schemes: BTreeSet::from([NetworkScheme::Https]),
+            allowed_ports: BTreeSet::from([port]),
+            allowed_hosts: vec![HostRule::new("localhost", false).unwrap()],
+            max_redirects: 5,
+            max_response_bytes: 1024 * 1024,
+            default_allow_public: false,
+            allow_private_addresses: true,
+        };
+        let ctx = context(policy.clone());
         let result = client
             .send(
+                &ctx,
                 HttpRequest {
-                    method: "GET".into(),
+                    method: HttpMethod::Get,
                     url: format!("https://localhost:{port}/"),
                     headers: Vec::new(),
-                    body: Vec::new(),
-                    timeout: None,
+                    body: None,
                 },
-                SessionInput::none(),
-                &ctx,
             )
             .unwrap();
-        assert_eq!(result.response.status, 200);
-        assert_eq!(result.response.body, b"secure");
+        assert_eq!(result.status, 200);
+        assert_eq!(result.body, b"secure");
         server.join().unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -811,31 +689,28 @@ mod tls_tests {
                 let _ = tls.read(&mut buf);
             }
         });
-        let policy = NetworkPolicy::new(
-            vec![AllowedScheme::Https],
-            vec![port],
-            vec![HostRule {
-                host: "localhost".into(),
-                allow_private_network: true,
-            }],
-            false,
-        );
-        let ctx = context(policy, port);
-        let client = HttpClient::new(None).unwrap();
-        let error = match client.send(
-            HttpRequest {
-                method: "GET".into(),
-                url: format!("https://localhost:{port}/"),
-                headers: Vec::new(),
-                body: Vec::new(),
-                timeout: None,
-            },
-            SessionInput::none(),
-            &ctx,
-        ) {
-            Ok(_) => panic!("self-signed certificate must be rejected"),
-            Err(error) => error,
+        let policy = NetworkPolicy {
+            schemes: BTreeSet::from([NetworkScheme::Https]),
+            allowed_ports: BTreeSet::from([port]),
+            allowed_hosts: vec![HostRule::new("localhost", false).unwrap()],
+            max_redirects: 5,
+            max_response_bytes: 1024 * 1024,
+            default_allow_public: false,
+            allow_private_addresses: true,
         };
-        assert_eq!(error.kind, RuntimeErrorKind::Tls);
+        let ctx = context(policy);
+        let client = HttpClient::new(None).unwrap();
+        let error = client
+            .send(
+                &ctx,
+                HttpRequest {
+                    method: HttpMethod::Get,
+                    url: format!("https://localhost:{port}/"),
+                    headers: Vec::new(),
+                    body: None,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(error, RuntimeError::Transport { ref code, .. } if code == "tls"));
     }
 }

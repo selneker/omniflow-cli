@@ -1,8 +1,9 @@
 //! Local-first PR.SOCIAL runtime implementation.
 //!
-//! This crate implements the frozen `prsocial-contracts::Runtime` interface.
+//! This crate implements the frozen `prsocial_contracts::Runtime` interface.
 //! It contains no workflow engine, no SQLite access and no second execution trait.
 
+mod browser;
 mod config;
 mod html;
 mod http;
@@ -13,24 +14,28 @@ mod session;
 
 pub use config::RuntimeConfig;
 
-use std::time::Instant;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use prsocial_contracts::{
-    BrowserOptions, BrowserSession, ExecContext, ExtractMode, ExtractResult, HttpRequest,
-    HttpResult, Runtime as RuntimeApi, RuntimeCapabilities, RuntimeError, RuntimeErrorKind,
-    SessionInput,
-};
-use prsocial_contracts::RuntimeErrorKind::{
-    BrowserUnavailable, InvalidInput, PolicyDenied,
+    ArtifactRef, BrowserNavigateRequest, BrowserNavigation, BrowserSession, ExecContext,
+    ExtractRequest, ExtractResponse, HttpRequest, HttpResponse, Runtime as RuntimeApi,
+    RuntimeError, SessionSnapshot,
 };
 
+use crate::browser::BrowserHandle;
 use crate::http::HttpClient;
 use crate::platform::Platform;
 
 pub struct RuntimeHost {
     platform: Platform,
     http: HttpClient,
-    capabilities: RuntimeCapabilities,
+    browser_binary: Option<PathBuf>,
+    browser_allow_no_sandbox: bool,
+    sessions: Mutex<HashMap<String, BrowserHandle>>,
+    next_token: AtomicU64,
 }
 
 impl RuntimeHost {
@@ -43,95 +48,121 @@ impl RuntimeHost {
         }
         let platform = Platform::detect()?;
         let http = HttpClient::new(config.extra_ca_bundle.as_deref())?;
-        // Browser network-policy enforcement is not enabled until the controlled
-        // proxy and its fail-closed checks are implemented and verified.
-        let browser_network_policy_enforced = false;
-        let capabilities = RuntimeCapabilities {
-            platform: platform.kind(),
-            paths: platform.paths().clone(),
-            browser: platform::browser_availability(
-                config.browser_path.as_deref(),
-                browser_network_policy_enforced,
-            ),
-            browser_network_policy_enforced,
-            http_custom_ca: true,
-            browser_custom_ca: false,
-        };
+        let browser_binary = platform::discover_browser(config.browser_path.as_deref());
         Ok(Self {
             platform,
             http,
-            capabilities,
+            browser_binary,
+            browser_allow_no_sandbox: config.browser_allow_no_sandbox,
+            sessions: Mutex::new(HashMap::new()),
+            next_token: AtomicU64::new(1),
         })
     }
 
     pub fn platform(&self) -> &Platform {
         &self.platform
     }
+
+    fn with_session<T>(
+        &self,
+        session: &BrowserSession,
+        action: impl FnOnce(&mut BrowserHandle) -> Result<T, RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| RuntimeError::internal("browser-session", "session lock poisoned"))?;
+        let handle = sessions
+            .get_mut(session.token())
+            .ok_or_else(|| RuntimeError::invalid("browser-session", "unknown browser session"))?;
+        action(handle)
+    }
 }
 
 impl RuntimeApi for RuntimeHost {
-    fn capabilities(&self) -> RuntimeCapabilities {
-        self.capabilities.clone()
-    }
-
     fn http(
         &self,
+        ctx: &ExecContext,
         request: HttpRequest,
-        session: SessionInput,
-        ctx: &ExecContext,
-    ) -> Result<HttpResult, RuntimeError> {
-        self.http.send(request, session, ctx)
+    ) -> Result<HttpResponse, RuntimeError> {
+        self.http.send(ctx, request)
     }
 
-    fn extract_html(
+    fn extract(
         &self,
-        body: &[u8],
-        content_type: Option<&str>,
-        selector: &str,
-        mode: ExtractMode,
         ctx: &ExecContext,
-    ) -> Result<ExtractResult, RuntimeError> {
-        html::extract_html(body, content_type, selector, mode, ctx)
+        request: ExtractRequest,
+    ) -> Result<ExtractResponse, RuntimeError> {
+        html::extract(ctx, request)
     }
 
-    fn open_browser(
+    fn browser_open(
         &self,
-        _options: BrowserOptions,
-        _session: SessionInput,
         ctx: &ExecContext,
-    ) -> Result<Box<dyn BrowserSession>, RuntimeError> {
-        if ctx.cancel.is_cancelled() {
-            return Err(RuntimeError::new(
-                RuntimeErrorKind::Cancelled,
-                "operation cancelled",
-                false,
-            ));
-        }
-        if Instant::now() >= ctx.deadline {
-            return Err(RuntimeError::new(
-                RuntimeErrorKind::DeadlineExceeded,
-                "step deadline exceeded",
-                false,
-            ));
-        }
-        if !self.capabilities.browser_network_policy_enforced {
-            return Err(RuntimeError::new(
-                PolicyDenied,
-                "browser network-policy enforcement is unavailable; browser launch refused",
-                false,
-            ));
-        }
-        match &self.capabilities.browser {
-            prsocial_contracts::BrowserAvailability::Available { .. } => Err(RuntimeError::new(
-                InvalidInput,
-                "browser engine is not yet available in this build",
-                false,
-            )),
-            prsocial_contracts::BrowserAvailability::Unavailable { .. } => Err(RuntimeError::new(
-                BrowserUnavailable,
-                "Chromium is unavailable",
-                false,
-            )),
-        }
+        snapshot: Option<SessionSnapshot>,
+    ) -> Result<BrowserSession, RuntimeError> {
+        ctx.check()?;
+        let Some(binary) = self.browser_binary.as_deref() else {
+            return Err(RuntimeError::Unsupported);
+        };
+        let handle = BrowserHandle::open(
+            binary,
+            ctx,
+            snapshot.as_ref(),
+            self.browser_allow_no_sandbox,
+        )?;
+        let token = format!(
+            "{}-{}",
+            std::process::id(),
+            self.next_token.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| RuntimeError::internal("browser-session", "session lock poisoned"))?;
+        sessions.insert(token.clone(), handle);
+        Ok(BrowserSession::from_runtime_token(token))
+    }
+
+    fn browser_navigate(
+        &self,
+        ctx: &ExecContext,
+        session: &BrowserSession,
+        request: BrowserNavigateRequest,
+    ) -> Result<BrowserNavigation, RuntimeError> {
+        self.with_session(session, |handle| handle.navigate(ctx, request))
+    }
+
+    fn browser_screenshot(
+        &self,
+        ctx: &ExecContext,
+        session: &BrowserSession,
+    ) -> Result<ArtifactRef, RuntimeError> {
+        self.with_session(session, |handle| handle.screenshot(ctx))
+    }
+
+    fn browser_snapshot(
+        &self,
+        ctx: &ExecContext,
+        session: &BrowserSession,
+    ) -> Result<SessionSnapshot, RuntimeError> {
+        self.with_session(session, |handle| handle.snapshot(ctx))
+    }
+
+    fn browser_close(
+        &self,
+        ctx: &ExecContext,
+        session: &BrowserSession,
+    ) -> Result<(), RuntimeError> {
+        let mut handle = {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| RuntimeError::internal("browser-session", "session lock poisoned"))?;
+            sessions.remove(session.token()).ok_or_else(|| {
+                RuntimeError::invalid("browser-session", "unknown browser session")
+            })?
+        };
+        handle.close(ctx)
     }
 }
