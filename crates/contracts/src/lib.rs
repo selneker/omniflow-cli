@@ -23,8 +23,12 @@ pub use network::{
     HostRule, NetworkPolicy, NetworkScheme, TrustedNetworkConfig, WorkflowNetworkConstraints,
 };
 pub use runtime::{
-    BrowserNavigateRequest, BrowserNavigation, BrowserSession, ExtractRequest, ExtractResponse,
-    ExtractRule, Header, HttpMethod, HttpRequest, HttpResponse, Runtime,
+    BrowserCapabilities, BrowserClickRequest, BrowserExtractMode, BrowserExtractRequest,
+    BrowserExtractResponse, BrowserExtractRule, BrowserFillRequest, BrowserKeyModifier,
+    BrowserNavigateRequest, BrowserNavigation, BrowserOperation, BrowserPressRequest,
+    BrowserSession, BrowserWaitCondition, BrowserWaitRequest, BrowserWaitResult, BrowserWaitTarget,
+    ExtractRequest, ExtractResponse, ExtractRule, Header, HttpMethod, HttpRequest, HttpResponse,
+    Runtime,
 };
 pub use secret::{SecretBytes, SecretString};
 pub use session::{MAX_SESSION_SNAPSHOT_BYTES, SessionSnapshot};

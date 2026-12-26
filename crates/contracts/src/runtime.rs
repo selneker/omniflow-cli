@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::time::Duration;
 
 use crate::{ArtifactRef, ExecContext, RuntimeError, SecretBytes, SecretString, SessionSnapshot};
 
@@ -118,6 +119,306 @@ pub struct ExtractResponse {
     pub values: BTreeMap<String, Vec<String>>,
 }
 
+/// Browser operations advertised by [`BrowserCapabilities`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BrowserOperation {
+    Open,
+    Navigate,
+    Click,
+    Fill,
+    Press,
+    WaitFor,
+    Extract,
+    Screenshot,
+    Snapshot,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BrowserExtractMode {
+    /// Rendered text (`innerText`).
+    Text,
+    /// Element content (`innerHTML`).
+    Html,
+    /// Current form-control value.
+    Value,
+    /// Value of the named attribute.
+    Attribute,
+}
+
+/// Browser support reported without launching a browser or performing I/O.
+/// `network_policy_enforced` may only be true when every navigation, including
+/// click- and press-induced navigation, is checked against `ExecContext::network`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrowserCapabilities {
+    pub available: bool,
+    pub network_policy_enforced: bool,
+    pub operations: BTreeSet<BrowserOperation>,
+    pub extract_modes: BTreeSet<BrowserExtractMode>,
+}
+
+/// Clicks exactly one matching element. Zero or multiple matches return
+/// `InvalidInput`; there is no implicit waiting. Navigation triggered by the
+/// click remains subject to `ExecContext::network`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserClickRequest {
+    pub selector: String,
+}
+
+impl BrowserClickRequest {
+    /// Performs structural validation; full CSS syntax is checked by Runtime.
+    pub fn validate(&self) -> Result<(), RuntimeError> {
+        validate_selector(&self.selector)
+    }
+}
+
+/// Replaces the value of exactly one matching element and dispatches input and
+/// change events. Zero or multiple matches return `InvalidInput`; the value is
+/// never appended implicitly. The value is always redacted in Debug.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BrowserFillRequest {
+    pub selector: String,
+    pub value: SecretString,
+}
+
+impl BrowserFillRequest {
+    /// Performs structural validation; full CSS syntax is checked by Runtime.
+    pub fn validate(&self) -> Result<(), RuntimeError> {
+        validate_selector(&self.selector)
+    }
+}
+
+impl fmt::Debug for BrowserFillRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrowserFillRequest")
+            .field("selector", &self.selector)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BrowserKeyModifier {
+    Alt,
+    Control,
+    Meta,
+    Shift,
+}
+
+/// Presses a validated key with optional modifiers. A selector must match
+/// exactly one element; without one, the currently focused element is targeted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserPressRequest {
+    /// Canonical key name, or a single printable ASCII character.
+    pub key: String,
+    pub modifiers: Vec<BrowserKeyModifier>,
+    pub selector: Option<String>,
+}
+
+impl BrowserPressRequest {
+    pub fn validate(&self) -> Result<(), RuntimeError> {
+        if !is_valid_key_name(&self.key) {
+            return Err(RuntimeError::invalid(
+                "invalid-key",
+                "key must be a canonical key name or a single printable ASCII character",
+            ));
+        }
+        if let Some(selector) = &self.selector {
+            validate_selector(selector)?;
+        }
+        Ok(())
+    }
+}
+
+/// Selector conditions apply to matching elements; navigation completion waits
+/// for the current navigation to finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BrowserWaitCondition {
+    /// At least one matching element exists.
+    Attached,
+    /// At least one matching element is visible.
+    Visible,
+    /// No matching element is visible (absent or hidden).
+    Hidden,
+    /// No matching element exists.
+    Detached,
+    /// The current navigation has completed.
+    NavigationComplete,
+}
+
+/// Selector conditions require a `Selector`; navigation completion requires
+/// `Navigation`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserWaitTarget {
+    Selector(String),
+    Navigation,
+}
+
+impl BrowserWaitTarget {
+    pub fn validate_for(&self, condition: BrowserWaitCondition) -> Result<(), RuntimeError> {
+        match (self, condition) {
+            (Self::Selector(_), BrowserWaitCondition::NavigationComplete) => {
+                Err(RuntimeError::invalid(
+                    "invalid-wait-target",
+                    "selector waits cannot await navigation",
+                ))
+            }
+            (Self::Navigation, BrowserWaitCondition::NavigationComplete) => Ok(()),
+            (Self::Navigation, _) => Err(RuntimeError::invalid(
+                "invalid-wait-target",
+                "navigation waits require NavigationComplete",
+            )),
+            (Self::Selector(selector), _) => validate_selector(selector),
+        }
+    }
+}
+
+/// Waits are interruptible and bounded by both the optional local timeout and
+/// `ExecContext::remaining()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserWaitRequest {
+    pub target: BrowserWaitTarget,
+    pub condition: BrowserWaitCondition,
+    /// Optional local wait limit, always bounded by `ExecContext::remaining()`.
+    pub timeout_ms: Option<u64>,
+}
+
+impl BrowserWaitRequest {
+    pub fn validate(&self) -> Result<(), RuntimeError> {
+        self.target.validate_for(self.condition)
+    }
+
+    /// Checks cancellation and the global deadline first, then returns the wait
+    /// budget bounded by both the local timeout and the global deadline.
+    pub fn wait_budget(&self, ctx: &ExecContext) -> Result<Duration, RuntimeError> {
+        ctx.check()?;
+        let remaining = ctx.remaining();
+        Ok(match self.timeout_ms {
+            Some(timeout_ms) => remaining.min(Duration::from_millis(timeout_ms)),
+            None => remaining,
+        })
+    }
+}
+
+/// Local timeout expiry returns `Ok(BrowserWaitResult { satisfied: false })`.
+/// Cancellation returns `Cancelled`; the global deadline returns
+/// `DeadlineExceeded`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserWaitResult {
+    pub satisfied: bool,
+}
+
+/// A rule extracts all matching elements in document order. Zero matches yield
+/// an empty result for the rule; missing attributes are omitted. Output is
+/// bounded by `RuntimeLimits::{max_extract_results, max_extract_value_bytes}`,
+/// returning `TooLarge` when exceeded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserExtractRule {
+    pub name: String,
+    pub selector: String,
+    pub mode: BrowserExtractMode,
+    /// Required and non-empty for `Attribute`; must be absent otherwise.
+    pub attribute: Option<String>,
+}
+
+impl BrowserExtractRule {
+    pub fn validate(&self) -> Result<(), RuntimeError> {
+        if self.name.trim().is_empty() {
+            return Err(RuntimeError::invalid(
+                "invalid-extract-rule",
+                "extract rule name must not be empty",
+            ));
+        }
+        validate_selector(&self.selector)?;
+        match (&self.mode, &self.attribute) {
+            (BrowserExtractMode::Attribute, Some(attribute)) if !attribute.trim().is_empty() => {
+                Ok(())
+            }
+            (BrowserExtractMode::Attribute, _) => Err(RuntimeError::invalid(
+                "invalid-extract-rule",
+                "attribute extraction requires a non-empty attribute name",
+            )),
+            (_, Some(_)) => Err(RuntimeError::invalid(
+                "invalid-extract-rule",
+                "attribute name is only valid for attribute extraction",
+            )),
+            (_, None) => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserExtractRequest {
+    pub rules: Vec<BrowserExtractRule>,
+}
+
+impl BrowserExtractRequest {
+    pub fn validate(&self) -> Result<(), RuntimeError> {
+        let mut names = BTreeSet::new();
+        for rule in &self.rules {
+            rule.validate()?;
+            if !names.insert(rule.name.as_str()) {
+                return Err(RuntimeError::invalid(
+                    "invalid-extract-rule",
+                    "extract rule names must be unique",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Extracted page content is sensitive and never revealed by Debug.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BrowserExtractResponse {
+    pub values: BTreeMap<String, Vec<String>>,
+}
+
+impl fmt::Debug for BrowserExtractResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrowserExtractResponse")
+            .field("values", &"[REDACTED]")
+            .finish()
+    }
+}
+
+fn validate_selector(selector: &str) -> Result<(), RuntimeError> {
+    if selector.trim().is_empty() || selector.contains('\0') {
+        return Err(RuntimeError::invalid(
+            "invalid-selector",
+            "selector must be a non-empty CSS selector",
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_key_name(key: &str) -> bool {
+    const NAMED_KEYS: &[&str] = &[
+        "Enter",
+        "Escape",
+        "Tab",
+        "Backspace",
+        "Delete",
+        "Insert",
+        "Home",
+        "End",
+        "PageUp",
+        "PageDown",
+        "ArrowUp",
+        "ArrowDown",
+        "ArrowLeft",
+        "ArrowRight",
+        "Space",
+    ];
+    const FUNCTION_KEYS: &[&str] = &[
+        "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14",
+        "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
+    ];
+    NAMED_KEYS.contains(&key)
+        || FUNCTION_KEYS.contains(&key)
+        || (key.len() == 1 && key.as_bytes()[0].is_ascii_graphic())
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct BrowserNavigateRequest {
     pub url: String,
@@ -173,6 +474,12 @@ pub trait Runtime: Send + Sync {
         request: ExtractRequest,
     ) -> Result<ExtractResponse, RuntimeError>;
 
+    /// Reports browser support without launching a browser or performing
+    /// network I/O. The default is fail-closed.
+    fn browser_capabilities(&self) -> BrowserCapabilities {
+        BrowserCapabilities::default()
+    }
+
     fn browser_open(
         &self,
         ctx: &ExecContext,
@@ -185,6 +492,62 @@ pub trait Runtime: Send + Sync {
         session: &BrowserSession,
         request: BrowserNavigateRequest,
     ) -> Result<BrowserNavigation, RuntimeError>;
+
+    /// Defaults to `Unsupported`. Runtime implementations check `ctx` and
+    /// `request.validate()` before acting.
+    fn browser_click(
+        &self,
+        ctx: &ExecContext,
+        session: &BrowserSession,
+        request: BrowserClickRequest,
+    ) -> Result<(), RuntimeError> {
+        let _ = (ctx, session, request);
+        Err(RuntimeError::Unsupported)
+    }
+
+    /// Defaults to `Unsupported`.
+    fn browser_fill(
+        &self,
+        ctx: &ExecContext,
+        session: &BrowserSession,
+        request: BrowserFillRequest,
+    ) -> Result<(), RuntimeError> {
+        let _ = (ctx, session, request);
+        Err(RuntimeError::Unsupported)
+    }
+
+    /// Defaults to `Unsupported`.
+    fn browser_press(
+        &self,
+        ctx: &ExecContext,
+        session: &BrowserSession,
+        request: BrowserPressRequest,
+    ) -> Result<(), RuntimeError> {
+        let _ = (ctx, session, request);
+        Err(RuntimeError::Unsupported)
+    }
+
+    /// Defaults to `Unsupported`.
+    fn browser_wait_for(
+        &self,
+        ctx: &ExecContext,
+        session: &BrowserSession,
+        request: BrowserWaitRequest,
+    ) -> Result<BrowserWaitResult, RuntimeError> {
+        let _ = (ctx, session, request);
+        Err(RuntimeError::Unsupported)
+    }
+
+    /// Defaults to `Unsupported`.
+    fn browser_extract(
+        &self,
+        ctx: &ExecContext,
+        session: &BrowserSession,
+        request: BrowserExtractRequest,
+    ) -> Result<BrowserExtractResponse, RuntimeError> {
+        let _ = (ctx, session, request);
+        Err(RuntimeError::Unsupported)
+    }
 
     fn browser_screenshot(
         &self,

@@ -1,12 +1,16 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use prsocial_contracts::{
-    ArtifactKind, ArtifactPolicy, ArtifactRef, CancelSignal, ExecContext, HostRule, HttpMethod,
-    HttpRequest, MAX_ARTIFACT_BYTES, MAX_SESSION_SNAPSHOT_BYTES, NetworkPolicy, NetworkScheme,
-    Runtime, RuntimeError, RuntimeLimits, SecretBytes, SecretString, SessionSnapshot,
-    TrustedNetworkConfig, WorkflowNetworkConstraints, is_safe_artifact_file_name,
+    ArtifactKind, ArtifactPolicy, ArtifactRef, BrowserCapabilities, BrowserClickRequest,
+    BrowserExtractMode, BrowserExtractRequest, BrowserExtractResponse, BrowserExtractRule,
+    BrowserFillRequest, BrowserKeyModifier, BrowserNavigateRequest, BrowserNavigation,
+    BrowserOperation, BrowserPressRequest, BrowserSession, BrowserWaitCondition,
+    BrowserWaitRequest, BrowserWaitResult, BrowserWaitTarget, CancelSignal, ExecContext, HostRule,
+    HttpMethod, HttpRequest, HttpResponse, MAX_ARTIFACT_BYTES, MAX_SESSION_SNAPSHOT_BYTES,
+    NetworkPolicy, NetworkScheme, Runtime, RuntimeError, RuntimeLimits, SecretBytes, SecretString,
+    SessionSnapshot, TrustedNetworkConfig, WorkflowNetworkConstraints, is_safe_artifact_file_name,
 };
 
 fn artifact_policy() -> ArtifactPolicy {
@@ -404,4 +408,410 @@ fn trusted_config_round_trips_and_validates() {
 fn artifact_policy_requires_absolute_dir() {
     assert!(ArtifactPolicy::new(PathBuf::from("relative/path")).is_err());
     assert!(ArtifactPolicy::new(PathBuf::from("/tmp/absolute")).is_ok());
+}
+
+struct LegacyRuntime;
+
+impl Runtime for LegacyRuntime {
+    fn http(
+        &self,
+        _ctx: &ExecContext,
+        _request: HttpRequest,
+    ) -> Result<HttpResponse, RuntimeError> {
+        Err(RuntimeError::Unsupported)
+    }
+
+    fn extract(
+        &self,
+        _ctx: &ExecContext,
+        _request: prsocial_contracts::ExtractRequest,
+    ) -> Result<prsocial_contracts::ExtractResponse, RuntimeError> {
+        Err(RuntimeError::Unsupported)
+    }
+
+    fn browser_open(
+        &self,
+        _ctx: &ExecContext,
+        _snapshot: Option<SessionSnapshot>,
+    ) -> Result<BrowserSession, RuntimeError> {
+        Err(RuntimeError::Unsupported)
+    }
+
+    fn browser_navigate(
+        &self,
+        _ctx: &ExecContext,
+        _session: &BrowserSession,
+        _request: BrowserNavigateRequest,
+    ) -> Result<BrowserNavigation, RuntimeError> {
+        Err(RuntimeError::Unsupported)
+    }
+
+    fn browser_screenshot(
+        &self,
+        _ctx: &ExecContext,
+        _session: &BrowserSession,
+    ) -> Result<ArtifactRef, RuntimeError> {
+        Err(RuntimeError::Unsupported)
+    }
+
+    fn browser_snapshot(
+        &self,
+        _ctx: &ExecContext,
+        _session: &BrowserSession,
+    ) -> Result<SessionSnapshot, RuntimeError> {
+        Err(RuntimeError::Unsupported)
+    }
+
+    fn browser_close(
+        &self,
+        _ctx: &ExecContext,
+        _session: &BrowserSession,
+    ) -> Result<(), RuntimeError> {
+        Err(RuntimeError::Unsupported)
+    }
+}
+
+fn live_exec_context() -> ExecContext {
+    ExecContext::new(
+        Instant::now() + Duration::from_secs(30),
+        NetworkPolicy::default(),
+        artifact_policy(),
+        RuntimeLimits::default(),
+        CancelSignal::never(),
+    )
+}
+
+#[test]
+fn default_browser_capabilities_are_fail_closed() {
+    let caps = BrowserCapabilities::default();
+    assert!(!caps.available);
+    assert!(!caps.network_policy_enforced);
+    assert!(caps.operations.is_empty());
+    assert!(caps.extract_modes.is_empty());
+    assert_eq!(LegacyRuntime.browser_capabilities(), caps);
+}
+
+#[test]
+fn browser_operations_default_to_unsupported_without_new_impl_methods() {
+    let runtime: &dyn Runtime = &LegacyRuntime;
+    let ctx = live_exec_context();
+    let session = BrowserSession::from_runtime_token("test-session");
+
+    assert_eq!(
+        runtime
+            .browser_click(
+                &ctx,
+                &session,
+                BrowserClickRequest {
+                    selector: "#submit".to_owned(),
+                },
+            )
+            .unwrap_err(),
+        RuntimeError::Unsupported
+    );
+    assert_eq!(
+        runtime
+            .browser_fill(
+                &ctx,
+                &session,
+                BrowserFillRequest {
+                    selector: "#name".to_owned(),
+                    value: SecretString::new("value"),
+                },
+            )
+            .unwrap_err(),
+        RuntimeError::Unsupported
+    );
+    assert_eq!(
+        runtime
+            .browser_press(
+                &ctx,
+                &session,
+                BrowserPressRequest {
+                    key: "Enter".to_owned(),
+                    modifiers: vec![BrowserKeyModifier::Control],
+                    selector: None,
+                },
+            )
+            .unwrap_err(),
+        RuntimeError::Unsupported
+    );
+    assert_eq!(
+        runtime
+            .browser_wait_for(
+                &ctx,
+                &session,
+                BrowserWaitRequest {
+                    target: BrowserWaitTarget::Selector("#submit".to_owned()),
+                    condition: BrowserWaitCondition::Visible,
+                    timeout_ms: Some(100),
+                },
+            )
+            .unwrap_err(),
+        RuntimeError::Unsupported
+    );
+    assert_eq!(
+        runtime
+            .browser_extract(
+                &ctx,
+                &session,
+                BrowserExtractRequest {
+                    rules: vec![BrowserExtractRule {
+                        name: "title".to_owned(),
+                        selector: "h1".to_owned(),
+                        mode: BrowserExtractMode::Text,
+                        attribute: None,
+                    }],
+                },
+            )
+            .unwrap_err(),
+        RuntimeError::Unsupported
+    );
+}
+
+#[test]
+fn browser_operation_and_extract_mode_representations() {
+    let operations = BTreeSet::from([
+        BrowserOperation::Open,
+        BrowserOperation::Navigate,
+        BrowserOperation::Click,
+        BrowserOperation::Fill,
+        BrowserOperation::Press,
+        BrowserOperation::WaitFor,
+        BrowserOperation::Extract,
+        BrowserOperation::Screenshot,
+        BrowserOperation::Snapshot,
+        BrowserOperation::Close,
+    ]);
+    assert_eq!(operations.len(), 10);
+    assert!(operations.contains(&BrowserOperation::Click));
+    assert!(BrowserOperation::Open < BrowserOperation::Close);
+
+    let modes = BTreeSet::from([
+        BrowserExtractMode::Text,
+        BrowserExtractMode::Html,
+        BrowserExtractMode::Value,
+        BrowserExtractMode::Attribute,
+    ]);
+    assert_eq!(modes.len(), 4);
+    assert!(modes.contains(&BrowserExtractMode::Attribute));
+    assert!(BrowserExtractMode::Text < BrowserExtractMode::Attribute);
+}
+
+#[test]
+fn fill_request_debug_never_reveals_secret_values() {
+    let request = BrowserFillRequest {
+        selector: "#password".to_owned(),
+        value: SecretString::new("super-secret-fill-value"),
+    };
+    let debug = format!("{request:?}");
+    assert!(!debug.contains("super-secret-fill-value"));
+    assert!(debug.contains("[REDACTED]"));
+    assert!(request.validate().is_ok());
+    assert!(
+        BrowserFillRequest {
+            selector: "  ".to_owned(),
+            value: SecretString::new("value"),
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+#[test]
+fn browser_extract_response_debug_never_reveals_extracted_content() {
+    let response = BrowserExtractResponse {
+        values: BTreeMap::from([(
+            "article".to_owned(),
+            vec!["private extracted content".to_owned()],
+        )]),
+    };
+    let debug = format!("{response:?}");
+    assert!(!debug.contains("private extracted content"));
+    assert!(debug.contains("[REDACTED]"));
+    assert_eq!(response.values["article"], ["private extracted content"]);
+}
+
+#[test]
+fn browser_wait_target_is_validated_for_its_condition() {
+    let selector = BrowserWaitTarget::Selector("#ready".to_owned());
+    for condition in [
+        BrowserWaitCondition::Attached,
+        BrowserWaitCondition::Visible,
+        BrowserWaitCondition::Hidden,
+        BrowserWaitCondition::Detached,
+    ] {
+        assert!(selector.validate_for(condition).is_ok());
+    }
+    assert!(
+        selector
+            .validate_for(BrowserWaitCondition::NavigationComplete)
+            .is_err()
+    );
+    assert_eq!(
+        BrowserWaitTarget::Selector(" ".to_owned())
+            .validate_for(BrowserWaitCondition::Visible)
+            .unwrap_err(),
+        RuntimeError::invalid(
+            "invalid-selector",
+            "selector must be a non-empty CSS selector"
+        )
+    );
+
+    assert!(
+        BrowserWaitTarget::Navigation
+            .validate_for(BrowserWaitCondition::NavigationComplete)
+            .is_ok()
+    );
+    for condition in [
+        BrowserWaitCondition::Attached,
+        BrowserWaitCondition::Visible,
+        BrowserWaitCondition::Hidden,
+        BrowserWaitCondition::Detached,
+    ] {
+        assert!(
+            BrowserWaitTarget::Navigation
+                .validate_for(condition)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn browser_wait_local_timeout_is_bounded_and_non_erroring() {
+    let ctx = live_exec_context();
+    let local = BrowserWaitRequest {
+        target: BrowserWaitTarget::Selector("#ready".to_owned()),
+        condition: BrowserWaitCondition::Visible,
+        timeout_ms: Some(50),
+    };
+    assert_eq!(local.wait_budget(&ctx).unwrap(), Duration::from_millis(50));
+    let immediate = BrowserWaitRequest {
+        timeout_ms: Some(0),
+        ..local.clone()
+    };
+    assert_eq!(immediate.wait_budget(&ctx).unwrap(), Duration::ZERO);
+
+    let unbounded = BrowserWaitRequest {
+        timeout_ms: None,
+        ..local.clone()
+    };
+    let remaining = unbounded.wait_budget(&ctx).unwrap();
+    assert!(remaining <= Duration::from_secs(30));
+    assert!(remaining > Duration::ZERO);
+
+    let past = ExecContext::new(
+        Instant::now() - Duration::from_millis(1),
+        NetworkPolicy::default(),
+        artifact_policy(),
+        RuntimeLimits::default(),
+        CancelSignal::never(),
+    );
+    assert_eq!(
+        local.wait_budget(&past).unwrap_err(),
+        RuntimeError::DeadlineExceeded
+    );
+    let cancelled = ExecContext::new(
+        Instant::now() - Duration::from_millis(1),
+        NetworkPolicy::default(),
+        artifact_policy(),
+        RuntimeLimits::default(),
+        CancelSignal::new(|| true),
+    );
+    assert_eq!(
+        local.wait_budget(&cancelled).unwrap_err(),
+        RuntimeError::Cancelled
+    );
+    let timeout_result = BrowserWaitResult { satisfied: false };
+    assert!(!timeout_result.satisfied);
+}
+
+#[test]
+fn browser_action_and_extract_requests_validate_inputs() {
+    assert!(
+        BrowserClickRequest {
+            selector: "#submit".to_owned()
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        BrowserClickRequest {
+            selector: String::new()
+        }
+        .validate()
+        .is_err()
+    );
+
+    for key in ["Enter", "a", "Space", "F12"] {
+        assert!(
+            BrowserPressRequest {
+                key: key.to_owned(),
+                modifiers: Vec::new(),
+                selector: Some("#field".to_owned()),
+            }
+            .validate()
+            .is_ok(),
+            "rejected {key}"
+        );
+    }
+    for key in ["", "enter", "NotAKey", "F25", "ab"] {
+        assert!(
+            BrowserPressRequest {
+                key: key.to_owned(),
+                modifiers: Vec::new(),
+                selector: None,
+            }
+            .validate()
+            .is_err(),
+            "accepted {key}"
+        );
+    }
+    assert!(
+        BrowserPressRequest {
+            key: "Enter".to_owned(),
+            modifiers: Vec::new(),
+            selector: Some(" ".to_owned()),
+        }
+        .validate()
+        .is_err()
+    );
+
+    let valid_rule = BrowserExtractRule {
+        name: "title".to_owned(),
+        selector: "h1".to_owned(),
+        mode: BrowserExtractMode::Text,
+        attribute: None,
+    };
+    assert!(
+        BrowserExtractRequest {
+            rules: vec![valid_rule.clone()]
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        BrowserExtractRequest {
+            rules: vec![valid_rule.clone(), valid_rule.clone()]
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        BrowserExtractRule {
+            attribute: Some("href".to_owned()),
+            ..valid_rule.clone()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        BrowserExtractRule {
+            mode: BrowserExtractMode::Attribute,
+            attribute: None,
+            ..valid_rule
+        }
+        .validate()
+        .is_err()
+    );
 }
