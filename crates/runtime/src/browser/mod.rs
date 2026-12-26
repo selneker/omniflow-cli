@@ -84,7 +84,7 @@ const ATTRIBUTE_JS: &str = r#"function(name) {
 pub(crate) struct BrowserHandle {
     browser: Option<Browser>,
     tab: Arc<Tab>,
-    _proxy: PolicyProxy,
+    proxy: PolicyProxy,
     process: ProcessGuard,
     _profile: TempDir,
     policy: NetworkPolicy,
@@ -203,7 +203,7 @@ impl BrowserHandle {
         let mut handle = Self {
             browser: Some(browser),
             tab,
-            _proxy: proxy,
+            proxy,
             process,
             _profile: profile,
             policy: ctx.network.clone(),
@@ -464,6 +464,7 @@ impl BrowserHandle {
         self.terminal = true;
         let _ = self.process.terminate();
         drop(self.browser.take());
+        self.proxy.shutdown();
         check
     }
 
@@ -544,6 +545,7 @@ impl Drop for BrowserHandle {
         self.terminal = true;
         let _ = self.process.terminate();
         drop(self.browser.take());
+        self.proxy.shutdown();
     }
 }
 

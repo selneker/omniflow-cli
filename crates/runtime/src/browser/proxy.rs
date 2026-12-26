@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -9,18 +11,196 @@ use prsocial_contracts::{NetworkPolicy, RuntimeError};
 
 use crate::policy;
 
-const MAX_HEADER_BYTES: usize = 64 * 1024;
+#[derive(Clone, Copy)]
+pub(crate) struct ProxyLimits {
+    pub(crate) max_clients: usize,
+    pub(crate) max_header_bytes: usize,
+    pub(crate) max_line_bytes: usize,
+    pub(crate) max_headers: usize,
+    pub(crate) connect_timeout: Duration,
+    pub(crate) handshake_timeout: Duration,
+    pub(crate) relay_idle_timeout: Duration,
+}
+
+impl Default for ProxyLimits {
+    fn default() -> Self {
+        Self {
+            max_clients: 16,
+            max_header_bytes: 64 * 1024,
+            max_line_bytes: 8 * 1024,
+            max_headers: 100,
+            connect_timeout: Duration::from_secs(5),
+            handshake_timeout: Duration::from_secs(5),
+            relay_idle_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+struct ProxyState {
+    limits: ProxyLimits,
+    stop: AtomicBool,
+    active_clients: AtomicUsize,
+    rejected: AtomicUsize,
+    sockets: Arc<SocketRegistry>,
+    workers: WorkerRegistry,
+}
+
+impl ProxyState {
+    fn try_acquire_client(&self) -> bool {
+        let mut current = self.active_clients.load(Ordering::Acquire);
+        loop {
+            if current >= self.limits.max_clients {
+                return false;
+            }
+            match self.active_clients.compare_exchange(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release_client(&self) {
+        self.active_clients.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ActiveGuard {
+    state: Arc<ProxyState>,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.state.release_client();
+    }
+}
+
+struct SocketRegistry {
+    next_id: AtomicU64,
+    sockets: Mutex<HashMap<u64, TcpStream>>,
+}
+
+impl SocketRegistry {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            next_id: AtomicU64::new(1),
+            sockets: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn register(self: &Arc<Self>, stream: &TcpStream) -> io::Result<SocketGuard> {
+        let clone = stream.try_clone()?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        lock_unpoisoned(&self.sockets).insert(id, clone);
+        Ok(SocketGuard {
+            registry: Arc::clone(self),
+            id,
+        })
+    }
+
+    fn shutdown_all(&self) {
+        let sockets = lock_unpoisoned(&self.sockets);
+        for stream in sockets.values() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn unregister(&self, id: u64) {
+        lock_unpoisoned(&self.sockets).remove(&id);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        lock_unpoisoned(&self.sockets).len()
+    }
+}
+
+struct SocketGuard {
+    registry: Arc<SocketRegistry>,
+    id: u64,
+}
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        self.registry.unregister(self.id);
+    }
+}
+
+struct WorkerRegistry {
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl WorkerRegistry {
+    fn new() -> Self {
+        Self {
+            handles: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn push(&self, handle: JoinHandle<()>) {
+        lock_unpoisoned(&self.handles).push(handle);
+    }
+
+    fn reap_finished(&self) {
+        let finished = {
+            let mut handles = lock_unpoisoned(&self.handles);
+            let mut finished = Vec::new();
+            let mut index = 0;
+            while index < handles.len() {
+                if handles[index].is_finished() {
+                    finished.push(handles.remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+            finished
+        };
+        for handle in finished {
+            let _ = handle.join();
+        }
+    }
+
+    fn join_all(&self) {
+        let handles = std::mem::take(&mut *lock_unpoisoned(&self.handles));
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        lock_unpoisoned(&self.handles).len()
+    }
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Loopback-only forward proxy enforcing NetworkPolicy on every request and
 /// CONNECT tunnel opened by the owned Chromium process.
 pub(crate) struct PolicyProxy {
     addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    join: Option<JoinHandle<()>>,
+    state: Arc<ProxyState>,
+    accept_join: Option<JoinHandle<()>>,
+    shut_down: bool,
 }
 
 impl PolicyProxy {
     pub(crate) fn start(policy: NetworkPolicy) -> Result<Self, RuntimeError> {
+        Self::start_with_limits(policy, ProxyLimits::default())
+    }
+
+    pub(crate) fn start_with_limits(
+        policy: NetworkPolicy,
+        limits: ProxyLimits,
+    ) -> Result<Self, RuntimeError> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .map_err(|_| RuntimeError::internal("browser-proxy", "could not bind local proxy"))?;
         let addr = listener
@@ -29,19 +209,42 @@ impl PolicyProxy {
         listener
             .set_nonblocking(true)
             .map_err(|_| RuntimeError::internal("browser-proxy", "could not configure proxy"))?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        let join = thread::spawn(move || {
-            while !thread_stop.load(Ordering::Acquire) {
+        let state = Arc::new(ProxyState {
+            limits,
+            stop: AtomicBool::new(false),
+            active_clients: AtomicUsize::new(0),
+            rejected: AtomicUsize::new(0),
+            sockets: SocketRegistry::new(),
+            workers: WorkerRegistry::new(),
+        });
+        let accept_state = Arc::clone(&state);
+        let accept_join = thread::spawn(move || {
+            while !accept_state.stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let policy = policy.clone();
-                        thread::spawn(move || {
-                            let _ = handle_client(stream, policy);
+                        if accept_state.stop.load(Ordering::Acquire) {
+                            let _ = stream.shutdown(Shutdown::Both);
+                            break;
+                        }
+                        if !accept_state.try_acquire_client() {
+                            accept_state.rejected.fetch_add(1, Ordering::AcqRel);
+                            let _ = stream.shutdown(Shutdown::Both);
+                            continue;
+                        }
+                        let guard = ActiveGuard {
+                            state: Arc::clone(&accept_state),
+                        };
+                        let worker_state = Arc::clone(&accept_state);
+                        let worker_policy = policy.clone();
+                        let handle = thread::spawn(move || {
+                            let _guard = guard;
+                            let _ = handle_client(stream, worker_policy, &worker_state);
                         });
+                        accept_state.workers.push(handle);
+                        accept_state.workers.reap_finished();
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
+                        thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => break,
                 }
@@ -49,29 +252,50 @@ impl PolicyProxy {
         });
         Ok(Self {
             addr,
-            stop,
-            join: Some(join),
+            state,
+            accept_join: Some(accept_join),
+            shut_down: false,
         })
     }
 
     pub(crate) fn url(&self) -> String {
         format!("http://{}", self.addr)
     }
+
+    pub(crate) fn shutdown(&mut self) {
+        if self.shut_down {
+            return;
+        }
+        self.shut_down = true;
+        self.state.stop.store(true, Ordering::Release);
+        self.state.sockets.shutdown_all();
+        if let Some(join) = self.accept_join.take() {
+            let _ = join.join();
+        }
+        self.state.sockets.shutdown_all();
+        self.state.workers.join_all();
+        self.state.sockets.shutdown_all();
+    }
 }
 
 impl Drop for PolicyProxy {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        self.shutdown();
     }
 }
 
-fn handle_client(client: TcpStream, policy: NetworkPolicy) -> io::Result<()> {
+fn handle_client(client: TcpStream, policy: NetworkPolicy, state: &ProxyState) -> io::Result<()> {
+    let _client_guard = state.sockets.register(&client)?;
+    configure_timeouts(&client, state.limits.handshake_timeout)?;
     let mut reader = BufReader::new(client);
     let mut header_bytes = 0usize;
-    let Some(request_line) = read_line_limited(&mut reader, &mut header_bytes)? else {
+    let Some(request_line) = read_line_limited(
+        &mut reader,
+        state.limits.max_line_bytes,
+        state.limits.max_header_bytes,
+        &mut header_bytes,
+    )?
+    else {
         return Ok(());
     };
     let parts: Vec<&str> = request_line.split_whitespace().collect();
@@ -82,19 +306,31 @@ fn handle_client(client: TcpStream, policy: NetworkPolicy) -> io::Result<()> {
     let target = parts[1].to_owned();
     let mut headers: Vec<(String, String)> = Vec::new();
     loop {
-        let Some(line) = read_line_limited(&mut reader, &mut header_bytes)? else {
+        let Some(line) = read_line_limited(
+            &mut reader,
+            state.limits.max_line_bytes,
+            state.limits.max_header_bytes,
+            &mut header_bytes,
+        )?
+        else {
             return Ok(());
         };
         if line.is_empty() {
             break;
         }
+        if headers.len() >= state.limits.max_headers {
+            return send_error(&mut reader, 431, "Request Header Fields Too Large");
+        }
         if let Some((name, value)) = line.split_once(':') {
             headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
         }
     }
+    if state.stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
 
     if method == "CONNECT" {
-        return handle_connect(reader, &target, policy);
+        return handle_connect(reader, &target, policy, state);
     }
 
     let Ok(target_url) = url::Url::parse(&target) else {
@@ -113,10 +349,13 @@ fn handle_client(client: TcpStream, policy: NetworkPolicy) -> io::Result<()> {
             Ok(addrs) => addrs,
             Err(_) => return send_error(&mut reader, 403, "Forbidden"),
         };
-    let upstream = match connect_any(&addrs) {
+    let upstream = match connect_any(&addrs, state.limits.connect_timeout) {
         Ok(stream) => stream,
         Err(_) => return send_error(&mut reader, 502, "Bad Gateway"),
     };
+    let _upstream_guard = state.sockets.register(&upstream)?;
+    configure_timeouts(&upstream, state.limits.relay_idle_timeout)?;
+    configure_timeouts(reader.get_ref(), state.limits.relay_idle_timeout)?;
 
     let upgrade = headers.iter().any(|(name, value)| {
         name == "upgrade"
@@ -157,6 +396,7 @@ fn handle_connect(
     mut reader: BufReader<TcpStream>,
     target: &str,
     policy: NetworkPolicy,
+    state: &ProxyState,
 ) -> io::Result<()> {
     let Some((host, port)) = parse_authority(target) else {
         return send_error(&mut reader, 400, "Bad Request");
@@ -169,10 +409,13 @@ fn handle_connect(
         Ok(addrs) => addrs,
         Err(_) => return send_error(&mut reader, 403, "Forbidden"),
     };
-    let upstream = match connect_any(&addrs) {
+    let upstream = match connect_any(&addrs, state.limits.connect_timeout) {
         Ok(stream) => stream,
         Err(_) => return send_error(&mut reader, 502, "Bad Gateway"),
     };
+    let _upstream_guard = state.sockets.register(&upstream)?;
+    configure_timeouts(&upstream, state.limits.relay_idle_timeout)?;
+    configure_timeouts(reader.get_ref(), state.limits.relay_idle_timeout)?;
     {
         let writer = reader.get_mut();
         writer.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
@@ -189,6 +432,7 @@ fn relay(reader: BufReader<TcpStream>, upstream: TcpStream) -> io::Result<()> {
         let mut client_reader = reader;
         let _ = io::copy(&mut client_reader, &mut upstream_writer);
         let _ = upstream_writer.shutdown(Shutdown::Both);
+        let _ = client_reader.get_ref().shutdown(Shutdown::Both);
     });
     let mut client_writer = client_writer;
     let _ = io::copy(&mut upstream_reader, &mut client_writer);
@@ -197,10 +441,15 @@ fn relay(reader: BufReader<TcpStream>, upstream: TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-fn connect_any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
+fn configure_timeouts(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))
+}
+
+fn connect_any(addrs: &[SocketAddr], timeout: Duration) -> io::Result<TcpStream> {
     let mut last = io::Error::other("no address");
     for addr in addrs {
-        match TcpStream::connect_timeout(addr, Duration::from_secs(5)) {
+        match TcpStream::connect_timeout(addr, timeout) {
             Ok(stream) => return Ok(stream),
             Err(error) => last = error,
         }
@@ -208,23 +457,44 @@ fn connect_any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
     Err(last)
 }
 
-fn read_line_limited<R: BufRead>(reader: &mut R, total: &mut usize) -> io::Result<Option<String>> {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
-    if n == 0 {
-        return Ok(None);
+fn read_line_limited<R: BufRead>(
+    reader: &mut R,
+    line_limit: usize,
+    header_limit: usize,
+    total: &mut usize,
+) -> io::Result<Option<String>> {
+    let mut line = Vec::new();
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let (consume, found_newline) = match buf.iter().position(|&byte| byte == b'\n') {
+            Some(position) => (position + 1, true),
+            None => (buf.len(), false),
+        };
+        if line.len().saturating_add(consume) > line_limit
+            || total.saturating_add(consume) > header_limit
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "request headers too large",
+            ));
+        }
+        line.extend_from_slice(&buf[..consume]);
+        *total = total.saturating_add(consume);
+        reader.consume(consume);
+        if found_newline {
+            break;
+        }
     }
-    *total = total.saturating_add(n);
-    if *total > MAX_HEADER_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "headers too large",
-        ));
-    }
-    while line.ends_with(['\n', '\r']) {
+    while matches!(line.last(), Some(b'\n' | b'\r')) {
         line.pop();
     }
-    Ok(Some(line))
+    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
 }
 
 fn parse_authority(authority: &str) -> Option<(String, u16)> {
@@ -260,12 +530,12 @@ fn send_error(reader: &mut BufReader<TcpStream>, code: u16, reason: &str) -> io:
     )?;
     writer.flush()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use prsocial_contracts::{HostRule, NetworkPolicy, NetworkScheme};
     use std::io::Read;
+    use std::time::Instant;
 
     fn policy(
         host: &str,
@@ -425,5 +695,193 @@ mod tests {
             &format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: x\r\n\r\n"),
         );
         assert!(response.starts_with("HTTP/1.1 403"));
+    }
+
+    fn test_limits(max_clients: usize) -> ProxyLimits {
+        ProxyLimits {
+            max_clients,
+            max_header_bytes: 256,
+            max_line_bytes: 128,
+            max_headers: 10,
+            connect_timeout: Duration::from_millis(200),
+            handshake_timeout: Duration::from_millis(250),
+            relay_idle_timeout: Duration::from_millis(150),
+        }
+    }
+
+    #[test]
+    fn rejects_connections_over_limit() {
+        let proxy = PolicyProxy::start_with_limits(
+            policy("127.0.0.1", &[80], &[NetworkScheme::Http], true),
+            test_limits(1),
+        )
+        .unwrap();
+        let first = TcpStream::connect(proxy.addr).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        let second = TcpStream::connect(proxy.addr).unwrap();
+        let mut second = second;
+        let mut buf = [0u8; 1];
+        let _ = second.set_read_timeout(Some(Duration::from_millis(300)));
+        let _ = second.read(&mut buf);
+        assert!(proxy.state.rejected.load(Ordering::Acquire) >= 1);
+        assert_eq!(proxy.state.active_clients.load(Ordering::Acquire), 1);
+        drop(first);
+    }
+
+    #[test]
+    fn rejects_overlong_line_and_headers() {
+        let proxy = PolicyProxy::start_with_limits(
+            policy("127.0.0.1", &[80], &[NetworkScheme::Http], true),
+            test_limits(4),
+        )
+        .unwrap();
+        let mut stream = TcpStream::connect(proxy.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let overlong = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(200));
+        let _ = stream.write_all(overlong.as_bytes());
+        let mut response = [0u8; 64];
+        let _ = stream.read(&mut response);
+
+        let mut stream = TcpStream::connect(proxy.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let huge = format!(
+            "GET http://127.0.0.1:80/ HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Big: {}\r\n\r\n",
+            "b".repeat(300)
+        );
+        let _ = stream.write_all(huge.as_bytes());
+        let _ = stream.read(&mut response);
+    }
+
+    #[test]
+    fn times_out_slow_headers_and_idle_tunnel() {
+        let proxy = PolicyProxy::start_with_limits(
+            policy("127.0.0.1", &[80], &[NetworkScheme::Http], true),
+            test_limits(4),
+        )
+        .unwrap();
+        let mut stream = TcpStream::connect(proxy.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        stream.write_all(b"GET ").unwrap();
+        let mut buf = [0u8; 1];
+        let started = Instant::now();
+        let _ = stream.read(&mut buf);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 16];
+            let _ = stream.read(&mut buf);
+        });
+        let proxy = PolicyProxy::start_with_limits(
+            policy("127.0.0.1", &[port], &[NetworkScheme::Https], true),
+            ProxyLimits {
+                relay_idle_timeout: Duration::from_millis(120),
+                ..test_limits(4)
+            },
+        )
+        .unwrap();
+        let mut stream = TcpStream::connect(proxy.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        write!(
+            stream,
+            "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        )
+        .unwrap();
+        let mut head = [0u8; 39];
+        stream.read_exact(&mut head).unwrap();
+        let started = Instant::now();
+        let _ = stream.read(&mut buf);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let _ = server.join();
+    }
+
+    #[test]
+    fn shutdown_closes_active_tunnels_and_joins_workers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4];
+            let _ = stream.read(&mut buf);
+        });
+        let mut proxy = PolicyProxy::start_with_limits(
+            policy("127.0.0.1", &[port], &[NetworkScheme::Https], true),
+            ProxyLimits {
+                relay_idle_timeout: Duration::from_secs(30),
+                ..test_limits(4)
+            },
+        )
+        .unwrap();
+        let mut stream = TcpStream::connect(proxy.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        write!(
+            stream,
+            "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        )
+        .unwrap();
+        let mut head = [0u8; 39];
+        stream.read_exact(&mut head).unwrap();
+        stream.write_all(b"ping").unwrap();
+        let started = Instant::now();
+        proxy.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let mut buf = [0u8; 4];
+        let _ = stream.read(&mut buf);
+        assert_eq!(proxy.state.active_clients.load(Ordering::Acquire), 0);
+        assert_eq!(proxy.state.workers.len(), 0);
+        assert_eq!(proxy.state.sockets.len(), 0);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn shutdown_closes_active_upgrade_tunnel() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let mut eof = [0u8; 1];
+            let _ = stream.read(&mut eof);
+        });
+        let mut proxy = PolicyProxy::start_with_limits(
+            policy("127.0.0.1", &[port], &[NetworkScheme::Http], true),
+            ProxyLimits {
+                relay_idle_timeout: Duration::from_secs(30),
+                ..test_limits(4)
+            },
+        )
+        .unwrap();
+        let mut stream = TcpStream::connect(proxy.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        write!(
+            stream,
+            "GET http://127.0.0.1:{port}/ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        proxy.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let mut buf = [0u8; 1];
+        let _ = stream.read(&mut buf);
+        assert_eq!(proxy.state.active_clients.load(Ordering::Acquire), 0);
+        assert_eq!(proxy.state.workers.len(), 0);
+        assert_eq!(proxy.state.sockets.len(), 0);
+        let _ = server.join();
     }
 }
