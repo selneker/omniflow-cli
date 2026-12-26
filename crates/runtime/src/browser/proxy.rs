@@ -49,6 +49,7 @@ pub(crate) struct ProxyObserver {
 }
 
 impl ProxyObserver {
+    #[cfg(test)]
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             decisions: Mutex::new(Vec::new()),
@@ -228,10 +229,12 @@ pub(crate) struct PolicyProxy {
 }
 
 impl PolicyProxy {
+    #[cfg(test)]
     pub(crate) fn start(policy: NetworkPolicy) -> Result<Self, RuntimeError> {
         Self::start_with_limits(policy, ProxyLimits::default())
     }
 
+    #[cfg(test)]
     pub(crate) fn start_with_limits(
         policy: NetworkPolicy,
         limits: ProxyLimits,
