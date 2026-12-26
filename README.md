@@ -76,7 +76,20 @@ enqueued against.
       "id": "visit",
       "type": "browser",
       "url": "https://example.com/{{input.slug}}",
-      "screenshot": true
+      "screenshot": true,
+      "actions": [
+        {"type": "wait", "target": {"type": "selector", "selector": "#app"}, "condition": "visible", "timeout_ms": 5000},
+        {"type": "click", "selector": "#open-form"},
+        {"type": "fill", "selector": "#token", "value": "{{secret:API_TOKEN}}"},
+        {"type": "press", "key": "Enter", "selector": "#token"},
+        {
+          "type": "extract",
+          "rules": [
+            {"name": "headline", "selector": "h1", "mode": "text"},
+            {"name": "link", "selector": "a.next", "mode": "attribute", "attribute": "href"}
+          ]
+        }
+      ]
     },
     {
       "id": "pause",
@@ -94,9 +107,47 @@ Step types:
 - `extract`: `source_step` (an earlier HTTP step) and named `rules` with
   selectors.
 - `assert`: exactly one of `equals`, `contains`, or `not_empty: true`.
-- `browser`: `url`, optional `screenshot`. Browser steps are always classified
-  as side-effecting because navigation can carry a live session.
+- `browser`: `url`, optional `screenshot`, and optional ordered `actions`.
+  Browser steps are always classified as side-effecting because navigation and
+  interactive actions can carry a live session. Definitions without `actions`
+  remain valid and serialize without an `actions` field.
 - `sleep`: `millis` (maximum 60000).
+
+### Browser step actions
+
+A browser step opens one `BrowserSession`, navigates to `url`, then executes
+`actions` in declared order before taking an optional screenshot or snapshot and
+closing the session. The first failing action stops the remaining actions and
+Core still runs `browser_close` cleanup. Selectors and fill values are rendered
+with the same templates as other steps.
+
+- `click`: `selector`.
+- `fill`: `selector`, `value`. The rendered value is passed to Runtime as a
+  `SecretString` and is never logged or persisted by Core.
+- `press`: `key`, optional `modifiers` (`alt`, `control`, `meta`, `shift`),
+  optional `selector`.
+- `wait`: `target`, `condition`, optional `timeout_ms`.
+  - Wait targets are `{"type": "selector", "selector": "..."}` or
+    `{"type": "navigation"}`. Unknown target fields are rejected.
+  - Selector targets support `attached`, `visible`, `hidden`, and `detached`
+    conditions. The navigation target requires `navigation_complete`.
+  - A wait result of `satisfied: false` fails the step as a non-retryable
+    browser side-effect failure.
+- `extract`: `rules`, each with `name`, `selector`, optional `mode`, and
+  optional `attribute`. Rule names must be identifiers and unique within the
+  browser step.
+  - Modes are `text` (default), `html`, `value`, and `attribute`. Attribute
+    mode requires a non-empty `attribute`; other modes reject it.
+
+Extraction results are added to the browser step output as
+`extract.values` (rule name to all extracted values) and `extract.first` (rule
+name to the first value, or an empty string when no value was returned). Later
+steps can reference them with templates such as
+`{{steps.visit.extract.first.headline}}` or
+`{{steps.visit.extract.values.link.0}}`. Extracted content stays in the
+in-memory template context of the execution and is subject to Runtime extraction
+result-count and value-size limits; it is not written to SQLite, logs, or
+artifacts.
 
 Every step may define explicit `variables` rendered before the step runs.
 Placeholders are `{{input.path}}`, `{{vars.name}}`, `{{steps.id.path}}`
@@ -112,9 +163,11 @@ they can never enable public defaults, private addresses, extra redirects, or a
 larger response limit.
 
 Read-only steps are HTTP `GET`/`HEAD`, extract, assert, and sleep. All database
-mutations and browser navigation are side-effecting. Automatic retries are
-limited to retryable Runtime transport/protocol/internal failures *before* a
-side effect starts; any side effect disables automatic retry. Manual retry is an
+mutations and all browser steps (navigation and actions) are side-effecting.
+Automatic retries are limited to retryable Runtime transport/protocol/internal
+failures *before* a side effect starts; once a browser step has opened a session
+and started side effects, including failures in a later action, unfulfilled wait,
+cancellation, or deadline, automatic retry is disabled. Manual retry is an
 explicit operator action and always creates a fresh execution ID.
 
 ## CLI reference
@@ -187,9 +240,14 @@ artifact metadata only; it never prints session snapshot contents.
   explicitly enabled `default_allow_public`; private-address blocking and
   resolved-IP checks remain mandatory in Runtime.
 - **Runtime boundary:** one object-safe `Runtime` trait: `http`, `extract`,
-  `browser_open`, `browser_navigate`, `browser_screenshot`, `browser_snapshot`,
-  `browser_close`. `ExecContext` carries one monotonic deadline shared across
-  steps and a cancellation probe. Cancellation takes precedence over deadline.
+  `browser_capabilities`, `browser_open`, `browser_navigate`, `browser_click`,
+  `browser_fill`, `browser_press`, `browser_wait_for`, `browser_extract`,
+  `browser_screenshot`, `browser_snapshot`, `browser_close`. The interactive
+  Browser methods default to `Unsupported` in the trait; Core calls them
+  directly and does not gate workflows on `browser_capabilities`.
+  `ExecContext` carries one monotonic deadline shared across steps, the narrowed
+  network policy, and a cancellation probe. Cancellation takes precedence over
+  deadline.
 - **SQLite:** schema migrations are versioned (`schema_migrations`, currently
   version 1) with WAL mode, foreign keys, busy timeout, and private file modes
   (state/artifact directories `0700`; DB, sidecars, and worker lock `0600` on
@@ -222,21 +280,28 @@ artifact metadata only; it never prints session snapshot contents.
   4 MiB enforced at creation, save, and load. Only browser tasks with
   `persist_session` and an account load/save snapshots; Core never inspects
   contents. Snapshot saves are execution-fenced.
-- **Secrets:** `SecretString`, `SecretBytes`, HTTP headers, and HTTP request and
-  response Debug output redact values. Secrets are only expanded in Core at the
-  final Runtime call site and are never written to SQLite, artifacts, logs,
-  diagnostics, or CLI workflow output.
+- **Secrets:** `SecretString`, `SecretBytes`, HTTP headers, browser fill values,
+  and HTTP request and response Debug output redact values. Secrets are only
+  expanded in Core at the final Runtime call site, including browser action
+  selectors and fill values, and are never written to SQLite, artifacts, logs,
+  diagnostics, or CLI workflow output. Browser extraction output is also kept
+  out of persistence.
 
 ## Testing
 
 The test suite covers contract invariants, frozen runtime trait object safety,
 network narrowing and default-deny behavior, workflow immutability and
-validation, template and secret redaction, secret non-persistence in Core state
-files, SQLite migration/reopen and file modes, symlink rejection, queue order
-and idempotency, worker locking, crash recovery, manual retry with fresh
-execution IDs, execution fencing, cancellation and deadline handling, side
-effect retry rules, artifact confinement/limits, session snapshot persistence
-and size limits, mock Runtime integration, and CLI end-to-end commands.
+validation, browser step action schema and wait-target validation, ordered
+browser actions, secret redaction in browser fill values, browser extraction
+mapping and limits, unsupported browser operations, intermediate browser action
+failure and session cleanup, browser cancellation and deadline handling, browser
+side-effect retry rules and network-policy forwarding, template and secret
+redaction, secret non-persistence in Core state files, SQLite
+migration/reopen and file modes, symlink rejection, queue order and idempotency,
+worker locking, crash recovery, manual retry with fresh execution IDs, execution
+fencing, side effect retry rules, artifact confinement/limits, session snapshot
+persistence and size limits, mock Runtime integration, and CLI end-to-end
+commands.
 
 ```sh
 nice -n 10 cargo test --workspace -- --test-threads=1
@@ -247,3 +312,7 @@ Physical Android/Termux validation is still pending real hardware. The real
 `crates/runtime` implementation is still pending the Runtime team; until it is
 linked, execution paths are validated with the in-repo mock `Runtime` and
 `prsocial run --due` fails closed with an explicit runtime-unavailable error.
+The concrete Runtime must implement the interactive browser methods
+(`browser_click`, `browser_fill`, `browser_press`, `browser_wait_for`,
+`browser_extract`) with the documented contract semantics; until then those
+actions fail closed with `RuntimeError::Unsupported`.

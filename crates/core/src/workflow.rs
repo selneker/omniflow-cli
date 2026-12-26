@@ -147,11 +147,34 @@ pub struct BrowserWaitAction {
     pub timeout_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BrowserWaitTarget {
     Selector(BrowserSelectorTarget),
     Navigation,
+}
+
+impl<'de> Deserialize<'de> for BrowserWaitTarget {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct NavigationTarget {}
+
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum RawTarget {
+            Selector(BrowserSelectorTarget),
+            Navigation(NavigationTarget),
+        }
+
+        Ok(match RawTarget::deserialize(deserializer)? {
+            RawTarget::Selector(target) => Self::Selector(target),
+            RawTarget::Navigation(NavigationTarget {}) => Self::Navigation,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

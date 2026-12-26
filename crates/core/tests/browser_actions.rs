@@ -695,3 +695,64 @@ fn workflow_validation_rejects_invalid_browser_actions() {
         .is_err()
     );
 }
+
+#[test]
+fn browser_wait_targets_reject_unknown_fields_and_round_trip() {
+    for condition in ["attached", "visible", "hidden", "detached"] {
+        let target = json!({"type": "selector", "selector": "#ready"});
+        let definition: WorkflowDefinition = serde_json::from_value(json!({
+            "name": "wf",
+            "steps": [{
+                "id": "visit", "type": "browser", "url": "https://example.com/",
+                "actions": [{"type": "wait", "target": target, "condition": condition}]
+            }]
+        }))
+        .unwrap();
+        definition.validate().unwrap();
+        let serialized = serde_json::to_value(&definition).unwrap();
+        assert_eq!(serialized["steps"][0]["actions"][0]["target"], target);
+        let reparsed: WorkflowDefinition = serde_json::from_value(serialized).unwrap();
+        assert_eq!(reparsed, definition);
+    }
+
+    let navigation = json!({"type": "navigation"});
+    let definition: WorkflowDefinition = serde_json::from_value(json!({
+        "name": "wf",
+        "steps": [{
+            "id": "visit", "type": "browser", "url": "https://example.com/",
+            "actions": [{
+                "type": "wait",
+                "target": navigation,
+                "condition": "navigation_complete"
+            }]
+        }]
+    }))
+    .unwrap();
+    definition.validate().unwrap();
+    let serialized = serde_json::to_value(&definition).unwrap();
+    assert_eq!(serialized["steps"][0]["actions"][0]["target"], navigation);
+    let reparsed: WorkflowDefinition = serde_json::from_value(serialized).unwrap();
+    assert_eq!(reparsed, definition);
+
+    for target in [
+        json!({"type": "navigation", "bogus": true}),
+        json!({"type": "selector", "selector": "#ready", "bogus": true}),
+    ] {
+        let result = serde_json::from_value::<WorkflowDefinition>(json!({
+            "name": "wf",
+            "steps": [{
+                "id": "visit", "type": "browser", "url": "https://example.com/",
+                "actions": [{
+                    "type": "wait",
+                    "target": target,
+                    "condition": if target["type"] == "navigation" {
+                        "navigation_complete"
+                    } else {
+                        "visible"
+                    }
+                }]
+            }]
+        }));
+        assert!(result.is_err());
+    }
+}
