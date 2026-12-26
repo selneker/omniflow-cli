@@ -1,3 +1,4 @@
+mod navigation;
 pub(crate) mod proxy;
 
 use std::collections::BTreeMap;
@@ -14,7 +15,6 @@ use std::time::{Duration, Instant};
 use headless_chrome::browser::tab::{ModifierKey, NoElementFound};
 use headless_chrome::protocol::cdp::{Network, Page};
 use headless_chrome::types::RemoteError;
-use headless_chrome::util::Timeout as WaitTimeout;
 use headless_chrome::{Browser, Element, Tab};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
@@ -29,6 +29,7 @@ use prsocial_contracts::{
 use serde_json::Value as JsonValue;
 use tempfile::TempDir;
 
+use self::navigation::NavigationTracker;
 use self::proxy::PolicyProxy;
 
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -88,6 +89,7 @@ pub(crate) struct BrowserHandle {
     process: ProcessGuard,
     _profile: TempDir,
     policy: NetworkPolicy,
+    navigation: Arc<NavigationTracker>,
     terminal: bool,
 }
 
@@ -189,13 +191,14 @@ impl BrowserHandle {
         };
 
         ctx.check()?;
-        let (browser, tab) = match run_bounded(&process_control, ctx, move || {
+        let (browser, tab, navigation) = match run_bounded(&process_control, ctx, move || {
             let browser = Browser::connect_with_timeout(ws_url, BROWSER_IDLE_TIMEOUT)
                 .map_err(|_| RuntimeError::protocol("browser", "could not connect to browser"))?;
             let tab = browser
                 .new_tab()
                 .map_err(|_| RuntimeError::protocol("browser", "could not create browser tab"))?;
-            Ok((browser, tab))
+            let navigation = NavigationTracker::attach(&tab)?;
+            Ok((browser, tab, navigation))
         }) {
             BoundedOutcome::Finished(result) => finish_guarded(ctx, result)?,
             BoundedOutcome::Aborted(error) => return Err(error),
@@ -207,6 +210,7 @@ impl BrowserHandle {
             process,
             _profile: profile,
             policy: ctx.network.clone(),
+            navigation,
             terminal: false,
         };
         if let Some(snapshot) = snapshot {
@@ -259,12 +263,14 @@ impl BrowserHandle {
         let timeout = action_timeout(ctx)?;
         self.tab.set_default_timeout(timeout);
         let tab = Arc::clone(&self.tab);
+        let navigation = Arc::clone(&self.navigation);
+        let action_ctx = ctx.clone();
         let url = target.url.to_string();
         self.run_cdp(ctx, move || {
+            let before = navigation.sequence();
             tab.navigate_to(&url)
                 .map_err(|_| RuntimeError::transport("browser-navigate", "navigation failed"))?;
-            tab.wait_until_navigated()
-                .map_err(|_| RuntimeError::transport("browser-navigate", "navigation timed out"))?;
+            navigation.wait_for_new_navigation(before, &action_ctx, timeout)?;
             Ok(BrowserNavigation {
                 final_url: tab.get_url(),
                 status: None,
@@ -286,6 +292,7 @@ impl BrowserHandle {
         let tab = Arc::clone(&self.tab);
         let selector = request.selector;
         let action_ctx = ctx.clone();
+        self.navigation.mark_interaction();
         self.run_cdp(ctx, move || {
             let element = find_exact(&tab, &selector, &action_ctx)?;
             element
@@ -352,6 +359,7 @@ impl BrowserHandle {
             .collect();
         let selector = request.selector.clone();
         let action_ctx = ctx.clone();
+        self.navigation.mark_interaction();
         self.run_cdp(ctx, move || {
             if let Some(selector) = selector.as_deref() {
                 let element = find_exact(&tab, selector, &action_ctx)?;
@@ -381,11 +389,12 @@ impl BrowserHandle {
         let budget = request.wait_budget(ctx)?;
         self.tab.set_default_timeout(budget);
         let tab = Arc::clone(&self.tab);
+        let navigation = Arc::clone(&self.navigation);
         let target = request.target.clone();
         let condition = request.condition;
         let action_ctx = ctx.clone();
         self.run_cdp(ctx, move || match target {
-            BrowserWaitTarget::Navigation => wait_navigation(&tab, &action_ctx),
+            BrowserWaitTarget::Navigation => navigation.wait_complete(&action_ctx, budget),
             BrowserWaitTarget::Selector(selector) => {
                 wait_selector(&tab, &selector, condition, &action_ctx, budget)
             }
@@ -836,25 +845,6 @@ fn query_elements<'a>(
                 Err(RuntimeError::protocol(
                     "browser-selector",
                     "browser element lookup failed",
-                ))
-            }
-        }
-    }
-}
-
-fn wait_navigation(tab: &Tab, ctx: &ExecContext) -> Result<BrowserWaitResult, RuntimeError> {
-    // headless_chrome treats "not currently navigating" as already complete, so
-    // a NavigationComplete wait with no active navigation succeeds immediately.
-    match tab.wait_until_navigated() {
-        Ok(_) => Ok(BrowserWaitResult { satisfied: true }),
-        Err(error) => {
-            ctx.check()?;
-            if error.downcast_ref::<WaitTimeout>().is_some() {
-                Ok(BrowserWaitResult { satisfied: false })
-            } else {
-                Err(RuntimeError::protocol(
-                    "browser-wait",
-                    "navigation wait failed",
                 ))
             }
         }
