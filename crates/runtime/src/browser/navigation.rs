@@ -261,7 +261,6 @@ impl TrackerState {
             if loader_id.is_none_or(|expected| expected == record.loader_id) {
                 record.terminal = true;
                 record.failed |= failed;
-                self.pending_interaction = None;
             }
         }
     }
