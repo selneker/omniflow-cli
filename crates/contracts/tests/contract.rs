@@ -135,6 +135,80 @@ fn workflow_constraints_only_narrow() {
 }
 
 #[test]
+fn trusted_wildcard_narrows_to_exact_and_wildcard_subdomains_only() {
+    let trusted = NetworkPolicy {
+        schemes: [NetworkScheme::Https].into_iter().collect(),
+        allowed_hosts: vec![HostRule::new("*.example.com", true).unwrap()],
+        allowed_ports: [443].into_iter().collect(),
+        ..NetworkPolicy::default()
+    };
+    let narrowed = |hosts: Vec<HostRule>| {
+        trusted.narrow_with(&WorkflowNetworkConstraints {
+            allowed_hosts: hosts,
+            ..WorkflowNetworkConstraints::default()
+        })
+    };
+
+    for (host, include_subdomains) in [
+        ("www.example.com", false),
+        ("www.example.com", true),
+        ("api.eu.example.com", false),
+        ("api.eu.example.com", true),
+    ] {
+        let policy = narrowed(vec![HostRule::new(host, include_subdomains).unwrap()]).unwrap();
+        assert_eq!(policy.allowed_hosts.len(), 1);
+        assert_eq!(policy.allowed_hosts[0].host, host);
+        assert_eq!(
+            policy.allowed_hosts[0].include_subdomains,
+            include_subdomains
+        );
+    }
+
+    let policy = narrowed(vec![HostRule::new("*.api.example.com", true).unwrap()]).unwrap();
+    assert_eq!(policy.allowed_hosts[0].host, "*.api.example.com");
+    assert!(policy.allows_host("www.api.example.com"));
+    assert!(!policy.allows_host("api.example.com"));
+
+    for (host, include_subdomains) in [
+        ("example.com", false),
+        ("example.com", true),
+        ("other.com", false),
+        ("www.other.com", false),
+        ("www.example.com.evil.test", false),
+        ("*.com", true),
+        ("*.other.com", true),
+    ] {
+        let err = narrowed(vec![HostRule::new(host, include_subdomains).unwrap()]).unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::PolicyDenied { ref code, .. } if code == "workflow-widens-hosts"),
+            "unexpected error for {host}: {err}"
+        );
+    }
+
+    // A candidate wildcard may not widen a narrower trusted wildcard.
+    let narrow_trusted = NetworkPolicy {
+        schemes: [NetworkScheme::Https].into_iter().collect(),
+        allowed_hosts: vec![HostRule::new("*.api.example.com", true).unwrap()],
+        allowed_ports: [443].into_iter().collect(),
+        ..NetworkPolicy::default()
+    };
+    for (host, include_subdomains) in [
+        ("*.example.com", true),
+        ("api.example.com", false),
+        ("api.example.com", true),
+        ("*.com", true),
+    ] {
+        let err = narrow_trusted
+            .narrow_with(&WorkflowNetworkConstraints {
+                allowed_hosts: vec![HostRule::new(host, include_subdomains).unwrap()],
+                ..WorkflowNetworkConstraints::default()
+            })
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::PolicyDenied { .. }));
+    }
+}
+
+#[test]
 fn host_matching_respects_dot_boundaries() {
     let exact = HostRule::new("example.com", false).unwrap();
     assert!(exact.matches("example.com"));
