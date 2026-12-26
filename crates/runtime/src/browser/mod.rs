@@ -1,5 +1,6 @@
 pub(crate) mod proxy;
 
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -10,25 +11,80 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use headless_chrome::browser::tab::{ModifierKey, NoElementFound};
 use headless_chrome::protocol::cdp::{Network, Page};
-use headless_chrome::{Browser, Tab};
-use prsocial_contracts::{
-    ArtifactKind, ArtifactRef, BrowserNavigateRequest, BrowserNavigation, ExecContext,
-    MAX_ARTIFACT_BYTES, MAX_ARTIFACT_TOTAL_BYTES, MAX_ARTIFACTS_PER_EXECUTION, NetworkPolicy,
-    RuntimeError, SessionSnapshot, is_safe_artifact_file_name,
-};
+use headless_chrome::types::RemoteError;
+use headless_chrome::util::Timeout as WaitTimeout;
+use headless_chrome::{Browser, Element, Tab};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
+use prsocial_contracts::{
+    ArtifactKind, ArtifactRef, BrowserClickRequest, BrowserExtractMode, BrowserExtractRequest,
+    BrowserExtractResponse, BrowserFillRequest, BrowserKeyModifier, BrowserNavigateRequest,
+    BrowserNavigation, BrowserPressRequest, BrowserWaitCondition, BrowserWaitRequest,
+    BrowserWaitResult, BrowserWaitTarget, ExecContext, MAX_ARTIFACT_BYTES,
+    MAX_ARTIFACT_TOTAL_BYTES, MAX_ARTIFACTS_PER_EXECUTION, NetworkPolicy, RuntimeError,
+    SessionSnapshot, is_safe_artifact_file_name,
+};
+use serde_json::Value as JsonValue;
 use tempfile::TempDir;
 
 use self::proxy::PolicyProxy;
 
 /// Security gate: remains false until the browser traffic-class enforcement
-/// tests (redirect, subresource, WebSocket, service worker) pass.
+/// tests (redirect, subresource, WebSocket, service worker, click/press
+/// navigation) pass.
 pub(crate) const NETWORK_POLICY_ENFORCEMENT_VERIFIED: bool = true;
 
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
 const BROWSER_ACTION_TIMEOUT: Duration = Duration::from_secs(30);
+// headless_chrome uses this as its idle event-loop timeout and CDP call timeout.
+// Real operation deadlines are enforced by with_watchdog killing the process group.
+const BROWSER_IDLE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+const FILL_JS: &str = r#"function(value) {
+    if (!('value' in this)) {
+        return false;
+    }
+    this.focus();
+    const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this), 'value');
+    if (descriptor && typeof descriptor.set === 'function') {
+        descriptor.set.call(this, value);
+    } else {
+        this.value = value;
+    }
+    this.dispatchEvent(new Event('input', { bubbles: true }));
+    this.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+}"#;
+
+const VISIBLE_JS: &str = r#"function() {
+    if (typeof this.checkVisibility === 'function') {
+        return !!this.checkVisibility();
+    }
+    const rect = this.getBoundingClientRect();
+    const style = window.getComputedStyle(this);
+    return !!(rect.width || rect.height)
+        && style.display !== 'none'
+        && style.visibility !== 'hidden'
+        && style.opacity !== '0';
+}"#;
+
+const TEXT_JS: &str = r#"function() {
+    return typeof this.innerText === 'string' ? this.innerText : '';
+}"#;
+
+const HTML_JS: &str = r#"function() {
+    return typeof this.innerHTML === 'string' ? this.innerHTML : '';
+}"#;
+
+const VALUE_JS: &str = r#"function() {
+    return this.value == null ? '' : String(this.value);
+}"#;
+
+const ATTRIBUTE_JS: &str = r#"function(name) {
+    return this.getAttribute(name);
+}"#;
 
 pub(crate) struct BrowserHandle {
     _browser: Browser,
@@ -140,11 +196,22 @@ impl BrowserHandle {
             thread::sleep(Duration::from_millis(25));
         };
 
-        let browser = Browser::connect_with_timeout(ws_url, BROWSER_ACTION_TIMEOUT)
-            .map_err(|_| RuntimeError::protocol("browser", "could not connect to browser"))?;
-        let tab = browser
-            .new_tab()
-            .map_err(|_| RuntimeError::protocol("browser", "could not create browser tab"))?;
+        ctx.check()?;
+        let browser = finish_guarded(
+            ctx,
+            with_watchdog(pgid, ctx, || {
+                Browser::connect_with_timeout(ws_url, BROWSER_IDLE_TIMEOUT)
+                    .map_err(|_| RuntimeError::protocol("browser", "could not connect to browser"))
+            }),
+        )?;
+        let tab = finish_guarded(
+            ctx,
+            with_watchdog(pgid, ctx, || {
+                browser
+                    .new_tab()
+                    .map_err(|_| RuntimeError::protocol("browser", "could not create browser tab"))
+            }),
+        )?;
         let mut handle = Self {
             _browser: browser,
             tab,
@@ -154,7 +221,10 @@ impl BrowserHandle {
             policy: ctx.network.clone(),
         };
         if let Some(snapshot) = snapshot {
-            handle.import_cookies(snapshot)?;
+            finish_guarded(
+                ctx,
+                with_watchdog(pgid, ctx, || handle.import_cookies(snapshot)),
+            )?;
         }
         Ok(handle)
     }
@@ -174,32 +244,20 @@ impl BrowserHandle {
                 "browser navigation supports only http and https",
             ));
         }
-        let timeout = BROWSER_ACTION_TIMEOUT.min(ctx.remaining());
-        if timeout.is_zero() {
-            return Err(RuntimeError::DeadlineExceeded);
-        }
+        let timeout = action_timeout(ctx)?;
         self.tab.set_default_timeout(timeout);
+        let tab = Arc::clone(&self.tab);
         let pgid = self.process.pgid;
         let result = with_watchdog(pgid, ctx, || {
-            let _ = self
-                .tab
-                .navigate_to(target.url.as_str())
+            tab.navigate_to(target.url.as_str())
                 .map_err(|_| RuntimeError::transport("browser-navigate", "navigation failed"))?;
-            self.tab
-                .wait_until_navigated()
+            tab.wait_until_navigated()
                 .map_err(|_| RuntimeError::transport("browser-navigate", "navigation timed out"))?;
             Ok(())
         });
-        match result {
-            Ok(()) => {}
-            Err(error) => {
-                ctx.check()?;
-                return Err(error);
-            }
-        }
-        ctx.check()?;
-        let final_url = self.tab.get_url();
-        let title = self.tab.get_title().ok();
+        finish_guarded(ctx, result)?;
+        let final_url = tab.get_url();
+        let title = tab.get_title().ok();
         Ok(BrowserNavigation {
             final_url,
             status: None,
@@ -207,13 +265,156 @@ impl BrowserHandle {
         })
     }
 
+    pub(crate) fn click(
+        &mut self,
+        ctx: &ExecContext,
+        request: BrowserClickRequest,
+    ) -> Result<(), RuntimeError> {
+        ctx.check()?;
+        self.ensure_policy(ctx)?;
+        request.validate()?;
+        let timeout = action_timeout(ctx)?;
+        self.tab.set_default_timeout(timeout);
+        let tab = Arc::clone(&self.tab);
+        let pgid = self.process.pgid;
+        let result = with_watchdog(pgid, ctx, || {
+            let element = find_exact(&tab, &request.selector, ctx)?;
+            element
+                .click()
+                .map_err(|_| map_action_error(ctx, "browser-click"))?;
+            Ok(())
+        });
+        finish_guarded(ctx, result)
+    }
+
+    pub(crate) fn fill(
+        &mut self,
+        ctx: &ExecContext,
+        request: BrowserFillRequest,
+    ) -> Result<(), RuntimeError> {
+        ctx.check()?;
+        self.ensure_policy(ctx)?;
+        request.validate()?;
+        let timeout = action_timeout(ctx)?;
+        self.tab.set_default_timeout(timeout);
+        let tab = Arc::clone(&self.tab);
+        let pgid = self.process.pgid;
+        let result = with_watchdog(pgid, ctx, || {
+            let element = find_exact(&tab, &request.selector, ctx)?;
+            let object = element
+                .call_js_fn(
+                    FILL_JS,
+                    vec![JsonValue::String(request.value.expose_secret().to_owned())],
+                    false,
+                )
+                .map_err(|_| map_action_error(ctx, "browser-fill"))?;
+            if object.value.and_then(|value| value.as_bool()) != Some(true) {
+                return Err(RuntimeError::invalid(
+                    "fill-target",
+                    "element cannot be filled",
+                ));
+            }
+            Ok(())
+        });
+        finish_guarded(ctx, result)
+    }
+
+    pub(crate) fn press(
+        &mut self,
+        ctx: &ExecContext,
+        request: BrowserPressRequest,
+    ) -> Result<(), RuntimeError> {
+        ctx.check()?;
+        self.ensure_policy(ctx)?;
+        request.validate()?;
+        let timeout = action_timeout(ctx)?;
+        self.tab.set_default_timeout(timeout);
+        let tab = Arc::clone(&self.tab);
+        let pgid = self.process.pgid;
+        let key = if request.key == "Space" {
+            " ".to_owned()
+        } else {
+            request.key.clone()
+        };
+        let modifiers: Vec<ModifierKey> = request
+            .modifiers
+            .iter()
+            .map(|modifier| match modifier {
+                BrowserKeyModifier::Alt => ModifierKey::Alt,
+                BrowserKeyModifier::Control => ModifierKey::Ctrl,
+                BrowserKeyModifier::Meta => ModifierKey::Meta,
+                BrowserKeyModifier::Shift => ModifierKey::Shift,
+            })
+            .collect();
+        let selector = request.selector.clone();
+        let result = with_watchdog(pgid, ctx, || {
+            if let Some(selector) = selector.as_deref() {
+                let element = find_exact(&tab, selector, ctx)?;
+                element
+                    .focus()
+                    .map_err(|_| map_action_error(ctx, "browser-press"))?;
+            }
+            let modifiers = if modifiers.is_empty() {
+                None
+            } else {
+                Some(modifiers.as_slice())
+            };
+            tab.press_key_with_modifiers(&key, modifiers)
+                .map_err(|_| map_action_error(ctx, "browser-press"))?;
+            Ok(())
+        });
+        finish_guarded(ctx, result)
+    }
+
+    pub(crate) fn wait_for(
+        &mut self,
+        ctx: &ExecContext,
+        request: BrowserWaitRequest,
+    ) -> Result<BrowserWaitResult, RuntimeError> {
+        ctx.check()?;
+        self.ensure_policy(ctx)?;
+        request.validate()?;
+        let budget = request.wait_budget(ctx)?;
+        self.tab.set_default_timeout(budget);
+        let tab = Arc::clone(&self.tab);
+        let pgid = self.process.pgid;
+        let result = with_watchdog(pgid, ctx, || match &request.target {
+            BrowserWaitTarget::Navigation => wait_navigation(&tab, ctx),
+            BrowserWaitTarget::Selector(selector) => {
+                wait_selector(&tab, selector, request.condition, ctx, budget)
+            }
+        });
+        finish_guarded(ctx, result)
+    }
+
+    pub(crate) fn extract(
+        &mut self,
+        ctx: &ExecContext,
+        request: BrowserExtractRequest,
+    ) -> Result<BrowserExtractResponse, RuntimeError> {
+        ctx.check()?;
+        self.ensure_policy(ctx)?;
+        request.validate()?;
+        let timeout = action_timeout(ctx)?;
+        self.tab.set_default_timeout(timeout);
+        let tab = Arc::clone(&self.tab);
+        let pgid = self.process.pgid;
+        let result = with_watchdog(pgid, ctx, || extract_from_tab(&tab, ctx, &request));
+        finish_guarded(ctx, result)
+    }
+
     pub(crate) fn screenshot(&mut self, ctx: &ExecContext) -> Result<ArtifactRef, RuntimeError> {
         ctx.check()?;
         self.ensure_policy(ctx)?;
-        let bytes = self
-            .tab
-            .capture_screenshot(Page::CaptureScreenshotFormatOption::Png, None, None, true)
-            .map_err(|_| RuntimeError::protocol("browser-screenshot", "screenshot failed"))?;
+        let timeout = action_timeout(ctx)?;
+        self.tab.set_default_timeout(timeout);
+        let tab = Arc::clone(&self.tab);
+        let pgid = self.process.pgid;
+        let result = with_watchdog(pgid, ctx, || {
+            tab.capture_screenshot(Page::CaptureScreenshotFormatOption::Png, None, None, true)
+                .map_err(|_| RuntimeError::protocol("browser-screenshot", "screenshot failed"))
+        });
+        let bytes = finish_guarded(ctx, result)?;
         let file_name = write_artifact(ctx, &bytes, "png")?;
         Ok(ArtifactRef {
             kind: ArtifactKind::Screenshot,
@@ -224,12 +425,19 @@ impl BrowserHandle {
 
     pub(crate) fn snapshot(&mut self, ctx: &ExecContext) -> Result<SessionSnapshot, RuntimeError> {
         ctx.check()?;
-        let cookies = self
-            .tab
-            .get_cookies()
-            .map_err(|_| RuntimeError::protocol("browser-session", "cookie snapshot failed"))?;
-        let bytes = serde_json::to_vec(&cookies)
-            .map_err(|_| RuntimeError::internal("browser-session", "cookie serialization failed"))?;
+        self.ensure_policy(ctx)?;
+        let timeout = action_timeout(ctx)?;
+        self.tab.set_default_timeout(timeout);
+        let tab = Arc::clone(&self.tab);
+        let pgid = self.process.pgid;
+        let result = with_watchdog(pgid, ctx, || {
+            tab.get_cookies()
+                .map_err(|_| RuntimeError::protocol("browser-session", "cookie snapshot failed"))
+        });
+        let cookies = finish_guarded(ctx, result)?;
+        let bytes = serde_json::to_vec(&cookies).map_err(|_| {
+            RuntimeError::internal("browser-session", "cookie serialization failed")
+        })?;
         SessionSnapshot::from_bytes(bytes)
     }
 
@@ -350,11 +558,19 @@ where
     let done = Arc::new(AtomicBool::new(false));
     let thread_done = Arc::clone(&done);
     let deadline = ctx.deadline;
+    let grace = ctx.limits.shutdown_grace;
     thread::scope(|scope| {
         let handle = scope.spawn(move || {
             while !thread_done.load(Ordering::Acquire) {
                 if Instant::now() >= deadline || ctx.is_cancelled() {
                     signal_group(pgid, Signal::SIGTERM);
+                    let kill_at = Instant::now() + grace;
+                    while !thread_done.load(Ordering::Acquire) && Instant::now() < kill_at {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    if !thread_done.load(Ordering::Acquire) {
+                        signal_group(pgid, Signal::SIGKILL);
+                    }
                     return;
                 }
                 thread::sleep(Duration::from_millis(20));
@@ -367,17 +583,258 @@ where
     })
 }
 
-fn write_artifact(ctx: &ExecContext, bytes: &[u8], extension: &str) -> Result<String, RuntimeError> {
+fn finish_guarded<T>(
+    ctx: &ExecContext,
+    result: Result<T, RuntimeError>,
+) -> Result<T, RuntimeError> {
+    match result {
+        Ok(value) => {
+            ctx.check()?;
+            Ok(value)
+        }
+        Err(error) => {
+            ctx.check()?;
+            Err(error)
+        }
+    }
+}
+
+fn action_timeout(ctx: &ExecContext) -> Result<Duration, RuntimeError> {
+    let timeout = BROWSER_ACTION_TIMEOUT.min(ctx.remaining());
+    if timeout.is_zero() {
+        Err(RuntimeError::DeadlineExceeded)
+    } else {
+        Ok(timeout)
+    }
+}
+
+fn map_action_error(ctx: &ExecContext, code: &str) -> RuntimeError {
+    if let Err(stop) = ctx.check() {
+        return stop;
+    }
+    RuntimeError::protocol(code, "browser action failed")
+}
+
+fn find_exact<'a>(
+    tab: &'a Tab,
+    selector: &str,
+    ctx: &ExecContext,
+) -> Result<Element<'a>, RuntimeError> {
+    let mut elements = query_elements(tab, selector, ctx)?;
+    if elements.len() != 1 {
+        return Err(RuntimeError::invalid(
+            "element-match",
+            "selector must match exactly one element",
+        ));
+    }
+    elements.pop().ok_or_else(|| {
+        RuntimeError::invalid("element-match", "selector must match exactly one element")
+    })
+}
+
+fn query_elements<'a>(
+    tab: &'a Tab,
+    selector: &str,
+    ctx: &ExecContext,
+) -> Result<Vec<Element<'a>>, RuntimeError> {
+    match tab.find_elements(selector) {
+        Ok(elements) => Ok(elements),
+        Err(error) => {
+            ctx.check()?;
+            if error.downcast_ref::<NoElementFound>().is_some() {
+                return Ok(Vec::new());
+            }
+            if error.downcast_ref::<RemoteError>().is_some() {
+                Err(RuntimeError::invalid(
+                    "invalid-selector",
+                    "selector is not valid CSS",
+                ))
+            } else {
+                Err(RuntimeError::protocol(
+                    "browser-selector",
+                    "browser element lookup failed",
+                ))
+            }
+        }
+    }
+}
+
+fn wait_navigation(tab: &Tab, ctx: &ExecContext) -> Result<BrowserWaitResult, RuntimeError> {
+    // headless_chrome treats "not currently navigating" as already complete, so
+    // a NavigationComplete wait with no active navigation succeeds immediately.
+    match tab.wait_until_navigated() {
+        Ok(_) => Ok(BrowserWaitResult { satisfied: true }),
+        Err(error) => {
+            ctx.check()?;
+            if error.downcast_ref::<WaitTimeout>().is_some() {
+                Ok(BrowserWaitResult { satisfied: false })
+            } else {
+                Err(RuntimeError::protocol(
+                    "browser-wait",
+                    "navigation wait failed",
+                ))
+            }
+        }
+    }
+}
+
+fn wait_selector(
+    tab: &Tab,
+    selector: &str,
+    condition: BrowserWaitCondition,
+    ctx: &ExecContext,
+    budget: Duration,
+) -> Result<BrowserWaitResult, RuntimeError> {
+    let local_deadline = Instant::now() + budget;
+    loop {
+        ctx.check()?;
+        if selector_condition(tab, selector, condition, ctx)? {
+            return Ok(BrowserWaitResult { satisfied: true });
+        }
+        ctx.check()?;
+        let now = Instant::now();
+        if now >= local_deadline {
+            return Ok(BrowserWaitResult { satisfied: false });
+        }
+        thread::sleep((local_deadline - now).min(Duration::from_millis(25)));
+    }
+}
+
+fn selector_condition(
+    tab: &Tab,
+    selector: &str,
+    condition: BrowserWaitCondition,
+    ctx: &ExecContext,
+) -> Result<bool, RuntimeError> {
+    match condition {
+        BrowserWaitCondition::Attached => Ok(!query_elements(tab, selector, ctx)?.is_empty()),
+        BrowserWaitCondition::Detached => Ok(query_elements(tab, selector, ctx)?.is_empty()),
+        BrowserWaitCondition::Visible => {
+            for element in query_elements(tab, selector, ctx)? {
+                if element_visible(&element, ctx)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        BrowserWaitCondition::Hidden => {
+            for element in query_elements(tab, selector, ctx)? {
+                if element_visible(&element, ctx)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        BrowserWaitCondition::NavigationComplete => Err(RuntimeError::invalid(
+            "invalid-wait-target",
+            "selector waits cannot await navigation",
+        )),
+    }
+}
+
+fn element_visible(element: &Element<'_>, ctx: &ExecContext) -> Result<bool, RuntimeError> {
+    match element.call_js_fn(VISIBLE_JS, Vec::new(), false) {
+        Ok(object) => Ok(object.value.and_then(|v| v.as_bool()).unwrap_or(false)),
+        Err(error) => {
+            ctx.check()?;
+            if error.downcast_ref::<RemoteError>().is_some() {
+                // Element detached between query and visibility check.
+                Ok(false)
+            } else {
+                Err(RuntimeError::protocol(
+                    "browser-wait",
+                    "visibility check failed",
+                ))
+            }
+        }
+    }
+}
+
+fn extract_from_tab(
+    tab: &Tab,
+    ctx: &ExecContext,
+    request: &BrowserExtractRequest,
+) -> Result<BrowserExtractResponse, RuntimeError> {
+    let mut values = BTreeMap::new();
+    let mut total_results = 0usize;
+    for rule in &request.rules {
+        ctx.check()?;
+        let elements = query_elements(tab, &rule.selector, ctx)?;
+        let mut rule_values = Vec::new();
+        for element in elements {
+            ctx.check()?;
+            let extracted = match rule.mode {
+                BrowserExtractMode::Text => {
+                    Some(eval_js_string(&element, TEXT_JS, Vec::new(), ctx)?.unwrap_or_default())
+                }
+                BrowserExtractMode::Html => {
+                    Some(eval_js_string(&element, HTML_JS, Vec::new(), ctx)?.unwrap_or_default())
+                }
+                BrowserExtractMode::Value => {
+                    Some(eval_js_string(&element, VALUE_JS, Vec::new(), ctx)?.unwrap_or_default())
+                }
+                BrowserExtractMode::Attribute => {
+                    let attribute = rule.attribute.as_deref().ok_or_else(|| {
+                        RuntimeError::invalid(
+                            "invalid-extract-rule",
+                            "attribute extraction requires a non-empty attribute name",
+                        )
+                    })?;
+                    eval_js_string(
+                        &element,
+                        ATTRIBUTE_JS,
+                        vec![JsonValue::String(attribute.to_owned())],
+                        ctx,
+                    )?
+                }
+            };
+            let Some(value) = extracted else {
+                continue;
+            };
+            if total_results >= ctx.limits.max_extract_results {
+                return Err(RuntimeError::TooLarge);
+            }
+            if value.len() > ctx.limits.max_extract_value_bytes {
+                return Err(RuntimeError::TooLarge);
+            }
+            total_results += 1;
+            rule_values.push(value);
+        }
+        values.insert(rule.name.clone(), rule_values);
+    }
+    Ok(BrowserExtractResponse { values })
+}
+
+fn eval_js_string(
+    element: &Element<'_>,
+    function: &str,
+    args: Vec<JsonValue>,
+    ctx: &ExecContext,
+) -> Result<Option<String>, RuntimeError> {
+    let object = element
+        .call_js_fn(function, args, false)
+        .map_err(|_| map_action_error(ctx, "browser-extract"))?;
+    let Some(value) = object.value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_str()
+        .map(|text| Some(text.to_owned()))
+        .ok_or_else(|| RuntimeError::protocol("browser-extract", "unexpected extraction result"))
+}
+
+fn write_artifact(
+    ctx: &ExecContext,
+    bytes: &[u8],
+    extension: &str,
+) -> Result<String, RuntimeError> {
     let policy = &ctx.artifacts;
-    let max_file = policy
-        .max_file_bytes
-        .min(MAX_ARTIFACT_BYTES);
-    let max_total = policy
-        .max_total_bytes
-        .min(MAX_ARTIFACT_TOTAL_BYTES);
-    let max_files = policy
-        .max_files
-        .min(MAX_ARTIFACTS_PER_EXECUTION);
+    let max_file = policy.max_file_bytes.min(MAX_ARTIFACT_BYTES);
+    let max_total = policy.max_total_bytes.min(MAX_ARTIFACT_TOTAL_BYTES);
+    let max_files = policy.max_files.min(MAX_ARTIFACTS_PER_EXECUTION);
     if bytes.len() as u64 > max_file {
         return Err(RuntimeError::TooLarge);
     }
@@ -407,13 +864,19 @@ fn write_artifact(ctx: &ExecContext, bytes: &[u8], extension: &str) -> Result<St
             Ok(mut file) => {
                 if file.write_all(bytes).is_err() {
                     let _ = std::fs::remove_file(&path);
-                    return Err(RuntimeError::internal("artifact", "could not write artifact"));
+                    return Err(RuntimeError::internal(
+                        "artifact",
+                        "could not write artifact",
+                    ));
                 }
                 return Ok(file_name);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => {
-                return Err(RuntimeError::internal("artifact", "could not create artifact"));
+                return Err(RuntimeError::internal(
+                    "artifact",
+                    "could not create artifact",
+                ));
             }
         }
     }

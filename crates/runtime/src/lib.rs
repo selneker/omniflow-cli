@@ -14,18 +14,20 @@ mod session;
 
 pub use config::RuntimeConfig;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use prsocial_contracts::{
-    ArtifactRef, BrowserNavigateRequest, BrowserNavigation, BrowserSession, ExecContext,
-    ExtractRequest, ExtractResponse, HttpRequest, HttpResponse, Runtime as RuntimeApi,
-    RuntimeError, SessionSnapshot,
+    ArtifactRef, BrowserCapabilities, BrowserClickRequest, BrowserExtractMode,
+    BrowserExtractRequest, BrowserExtractResponse, BrowserFillRequest, BrowserNavigateRequest,
+    BrowserNavigation, BrowserOperation, BrowserPressRequest, BrowserSession, BrowserWaitRequest,
+    BrowserWaitResult, ExecContext, ExtractRequest, ExtractResponse, HttpRequest, HttpResponse,
+    Runtime as RuntimeApi, RuntimeError, SessionSnapshot,
 };
 
-use crate::browser::BrowserHandle;
+use crate::browser::{BrowserHandle, NETWORK_POLICY_ENFORCEMENT_VERIFIED};
 use crate::http::HttpClient;
 use crate::platform::Platform;
 
@@ -34,7 +36,7 @@ pub struct RuntimeHost {
     http: HttpClient,
     browser_binary: Option<PathBuf>,
     browser_allow_no_sandbox: bool,
-    sessions: Mutex<HashMap<String, BrowserHandle>>,
+    sessions: Mutex<HashMap<String, Arc<Mutex<BrowserHandle>>>>,
     next_token: AtomicU64,
 }
 
@@ -68,23 +70,24 @@ impl RuntimeHost {
         session: &BrowserSession,
         action: impl FnOnce(&mut BrowserHandle) -> Result<T, RuntimeError>,
     ) -> Result<T, RuntimeError> {
-        let mut sessions = self
-            .sessions
+        let handle = {
+            let sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| RuntimeError::internal("browser-session", "session lock poisoned"))?;
+            sessions.get(session.token()).cloned().ok_or_else(|| {
+                RuntimeError::invalid("browser-session", "unknown browser session")
+            })?
+        };
+        let mut handle = handle
             .lock()
             .map_err(|_| RuntimeError::internal("browser-session", "session lock poisoned"))?;
-        let handle = sessions
-            .get_mut(session.token())
-            .ok_or_else(|| RuntimeError::invalid("browser-session", "unknown browser session"))?;
-        action(handle)
+        action(&mut handle)
     }
 }
 
 impl RuntimeApi for RuntimeHost {
-    fn http(
-        &self,
-        ctx: &ExecContext,
-        request: HttpRequest,
-    ) -> Result<HttpResponse, RuntimeError> {
+    fn http(&self, ctx: &ExecContext, request: HttpRequest) -> Result<HttpResponse, RuntimeError> {
         self.http.send(ctx, request)
     }
 
@@ -94,6 +97,34 @@ impl RuntimeApi for RuntimeHost {
         request: ExtractRequest,
     ) -> Result<ExtractResponse, RuntimeError> {
         html::extract(ctx, request)
+    }
+
+    fn browser_capabilities(&self) -> BrowserCapabilities {
+        if self.browser_binary.is_none() || !NETWORK_POLICY_ENFORCEMENT_VERIFIED {
+            return BrowserCapabilities::default();
+        }
+        BrowserCapabilities {
+            available: true,
+            network_policy_enforced: true,
+            operations: BTreeSet::from([
+                BrowserOperation::Open,
+                BrowserOperation::Navigate,
+                BrowserOperation::Click,
+                BrowserOperation::Fill,
+                BrowserOperation::Press,
+                BrowserOperation::WaitFor,
+                BrowserOperation::Extract,
+                BrowserOperation::Screenshot,
+                BrowserOperation::Snapshot,
+                BrowserOperation::Close,
+            ]),
+            extract_modes: BTreeSet::from([
+                BrowserExtractMode::Text,
+                BrowserExtractMode::Html,
+                BrowserExtractMode::Value,
+                BrowserExtractMode::Attribute,
+            ]),
+        }
     }
 
     fn browser_open(
@@ -120,7 +151,7 @@ impl RuntimeApi for RuntimeHost {
             .sessions
             .lock()
             .map_err(|_| RuntimeError::internal("browser-session", "session lock poisoned"))?;
-        sessions.insert(token.clone(), handle);
+        sessions.insert(token.clone(), Arc::new(Mutex::new(handle)));
         Ok(BrowserSession::from_runtime_token(token))
     }
 
@@ -131,6 +162,51 @@ impl RuntimeApi for RuntimeHost {
         request: BrowserNavigateRequest,
     ) -> Result<BrowserNavigation, RuntimeError> {
         self.with_session(session, |handle| handle.navigate(ctx, request))
+    }
+
+    fn browser_click(
+        &self,
+        ctx: &ExecContext,
+        session: &BrowserSession,
+        request: BrowserClickRequest,
+    ) -> Result<(), RuntimeError> {
+        self.with_session(session, |handle| handle.click(ctx, request))
+    }
+
+    fn browser_fill(
+        &self,
+        ctx: &ExecContext,
+        session: &BrowserSession,
+        request: BrowserFillRequest,
+    ) -> Result<(), RuntimeError> {
+        self.with_session(session, |handle| handle.fill(ctx, request))
+    }
+
+    fn browser_press(
+        &self,
+        ctx: &ExecContext,
+        session: &BrowserSession,
+        request: BrowserPressRequest,
+    ) -> Result<(), RuntimeError> {
+        self.with_session(session, |handle| handle.press(ctx, request))
+    }
+
+    fn browser_wait_for(
+        &self,
+        ctx: &ExecContext,
+        session: &BrowserSession,
+        request: BrowserWaitRequest,
+    ) -> Result<BrowserWaitResult, RuntimeError> {
+        self.with_session(session, |handle| handle.wait_for(ctx, request))
+    }
+
+    fn browser_extract(
+        &self,
+        ctx: &ExecContext,
+        session: &BrowserSession,
+        request: BrowserExtractRequest,
+    ) -> Result<BrowserExtractResponse, RuntimeError> {
+        self.with_session(session, |handle| handle.extract(ctx, request))
     }
 
     fn browser_screenshot(
@@ -154,7 +230,7 @@ impl RuntimeApi for RuntimeHost {
         ctx: &ExecContext,
         session: &BrowserSession,
     ) -> Result<(), RuntimeError> {
-        let mut handle = {
+        let handle = {
             let mut sessions = self
                 .sessions
                 .lock()
@@ -163,6 +239,9 @@ impl RuntimeApi for RuntimeHost {
                 RuntimeError::invalid("browser-session", "unknown browser session")
             })?
         };
+        let mut handle = handle
+            .lock()
+            .map_err(|_| RuntimeError::internal("browser-session", "session lock poisoned"))?;
         handle.close(ctx)
     }
 }

@@ -136,11 +136,7 @@ fn handle_origin(mut stream: TcpStream, _origin_port: u16, blocked_port: u16) {
                  }});"
             ),
         ),
-        "/redirect" => (
-            "302 Found",
-            "text/plain",
-            String::new(),
-        ),
+        "/redirect" => ("302 Found", "text/plain", String::new()),
         _ => ("404 Not Found", "text/plain", String::new()),
     };
     let location = if path == "/redirect" {
@@ -159,7 +155,11 @@ fn handle_origin(mut stream: TcpStream, _origin_port: u16, blocked_port: u16) {
 #[test]
 fn browser_network_policy_blocks_redirect_subresource_websocket_and_service_worker() {
     let chrome = chrome_path();
-    assert!(chrome.is_file(), "cached Chromium not found at {}", chrome.display());
+    assert!(
+        chrome.is_file(),
+        "cached Chromium not found at {}",
+        chrome.display()
+    );
     let fixture = Fixture::start();
     let artifact_dir = tempfile::tempdir().unwrap();
     let policy = NetworkPolicy {

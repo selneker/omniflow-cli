@@ -108,10 +108,11 @@ fn handle_client(client: TcpStream, policy: NetworkPolicy) -> io::Result<()> {
     if scheme != "http" && scheme != "ws" {
         return send_error(&mut reader, 403, "Forbidden");
     }
-    let addrs = match policy::resolve_validated(&target.host, target.port, target.allow_private_network) {
-        Ok(addrs) => addrs,
-        Err(_) => return send_error(&mut reader, 403, "Forbidden"),
-    };
+    let addrs =
+        match policy::resolve_validated(&target.host, target.port, target.allow_private_network) {
+            Ok(addrs) => addrs,
+            Err(_) => return send_error(&mut reader, 403, "Forbidden"),
+        };
     let upstream = match connect_any(&addrs) {
         Ok(stream) => stream,
         Err(_) => return send_error(&mut reader, 502, "Bad Gateway"),
@@ -125,11 +126,15 @@ fn handle_client(client: TcpStream, policy: NetworkPolicy) -> io::Result<()> {
         Some(query) => format!("{}?{}", target_url.path(), query),
         None => target_url.path().to_owned(),
     };
-    let path = if path.is_empty() { "/".to_owned() } else { path };
+    let path = if path.is_empty() {
+        "/".to_owned()
+    } else {
+        path
+    };
     let host_header = host_header(&target_url);
     let mut out = format!("{method} {path} {}\r\n", parts[2]);
     for (name, value) in &headers {
-        if name == "host" || name == "proxy-connection" {
+        if name == "host" || name == "proxy-connection" || name == "proxy-authorization" {
             continue;
         }
         if name == "connection" && !upgrade {
@@ -193,7 +198,7 @@ fn relay(reader: BufReader<TcpStream>, upstream: TcpStream) -> io::Result<()> {
 }
 
 fn connect_any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
-    let mut last = io::Error::new(io::ErrorKind::Other, "no address");
+    let mut last = io::Error::other("no address");
     for addr in addrs {
         match TcpStream::connect_timeout(addr, Duration::from_secs(5)) {
             Ok(stream) => return Ok(stream),
@@ -203,10 +208,7 @@ fn connect_any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
     Err(last)
 }
 
-fn read_line_limited<R: BufRead>(
-    reader: &mut R,
-    total: &mut usize,
-) -> io::Result<Option<String>> {
+fn read_line_limited<R: BufRead>(reader: &mut R, total: &mut usize) -> io::Result<Option<String>> {
     let mut line = String::new();
     let n = reader.read_line(&mut line)?;
     if n == 0 {
@@ -214,7 +216,10 @@ fn read_line_limited<R: BufRead>(
     }
     *total = total.saturating_add(n);
     if *total > MAX_HEADER_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "headers too large"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "headers too large",
+        ));
     }
     while line.ends_with(['\n', '\r']) {
         line.pop();
@@ -262,7 +267,12 @@ mod tests {
     use prsocial_contracts::{HostRule, NetworkPolicy, NetworkScheme};
     use std::io::Read;
 
-    fn policy(host: &str, ports: &[u16], schemes: &[NetworkScheme], private: bool) -> NetworkPolicy {
+    fn policy(
+        host: &str,
+        ports: &[u16],
+        schemes: &[NetworkScheme],
+        private: bool,
+    ) -> NetworkPolicy {
         NetworkPolicy {
             schemes: schemes.iter().copied().collect(),
             allowed_hosts: vec![HostRule::new(host, false).unwrap()],
@@ -294,13 +304,8 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .unwrap();
         });
-        let proxy = PolicyProxy::start(policy(
-            "127.0.0.1",
-            &[port],
-            &[NetworkScheme::Http],
-            true,
-        ))
-        .unwrap();
+        let proxy =
+            PolicyProxy::start(policy("127.0.0.1", &[port], &[NetworkScheme::Http], true)).unwrap();
         let response = send_raw(
             &proxy,
             &format!(
@@ -310,6 +315,43 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.ends_with("ok"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn strips_proxy_authorization_from_upstream_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buf[..n]);
+                if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            String::from_utf8_lossy(&bytes).into_owned()
+        });
+        let proxy =
+            PolicyProxy::start(policy("127.0.0.1", &[port], &[NetworkScheme::Http], true)).unwrap();
+        let response = send_raw(
+            &proxy,
+            &format!(
+                "GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Authorization: Basic secret-token\r\n\r\n"
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let received = server.join().unwrap().to_ascii_lowercase();
+        assert!(!received.contains("proxy-authorization"));
+        assert!(!received.contains("secret-token"));
     }
 
     #[test]
@@ -338,13 +380,8 @@ mod tests {
     fn blocks_private_destination_when_policy_forbids_it() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let proxy = PolicyProxy::start(policy(
-            "127.0.0.1",
-            &[port],
-            &[NetworkScheme::Http],
-            false,
-        ))
-        .unwrap();
+        let proxy = PolicyProxy::start(policy("127.0.0.1", &[port], &[NetworkScheme::Http], false))
+            .unwrap();
         let response = send_raw(
             &proxy,
             &format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
@@ -363,13 +400,8 @@ mod tests {
             stream.read_exact(&mut buf).unwrap();
             stream.write_all(&buf).unwrap();
         });
-        let proxy = PolicyProxy::start(policy(
-            "127.0.0.1",
-            &[port],
-            &[NetworkScheme::Https],
-            true,
-        ))
-        .unwrap();
+        let proxy = PolicyProxy::start(policy("127.0.0.1", &[port], &[NetworkScheme::Https], true))
+            .unwrap();
         let mut stream = TcpStream::connect(proxy.addr).unwrap();
         write!(
             stream,
@@ -385,13 +417,9 @@ mod tests {
         assert_eq!(&pong, b"ping");
         echo.join().unwrap();
 
-        let denied = PolicyProxy::start(policy(
-            "other.test",
-            &[port],
-            &[NetworkScheme::Https],
-            true,
-        ))
-        .unwrap();
+        let denied =
+            PolicyProxy::start(policy("other.test", &[port], &[NetworkScheme::Https], true))
+                .unwrap();
         let response = send_raw(
             &denied,
             &format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: x\r\n\r\n"),

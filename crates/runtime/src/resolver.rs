@@ -44,10 +44,7 @@ impl ValidatingResolver {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
-        let addrs: Vec<SocketAddr> = (host, port)
-            .to_socket_addrs()
-            .map_err(Error::Io)?
-            .collect();
+        let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().map_err(Error::Io)?.collect();
         if addrs.is_empty() {
             return Err(Error::HostNotFound);
         }

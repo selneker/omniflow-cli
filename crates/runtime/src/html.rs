@@ -1,8 +1,6 @@
 use std::collections::BTreeMap;
 
-use prsocial_contracts::{
-    ExecContext, ExtractRequest, ExtractResponse, RuntimeError,
-};
+use prsocial_contracts::{ExecContext, ExtractRequest, ExtractResponse, RuntimeError};
 use scraper::{Html, Selector};
 
 pub(crate) fn extract(
@@ -66,8 +64,10 @@ mod tests {
         let result = extract(&context(RuntimeLimits::default()), request.clone()).unwrap();
         assert_eq!(result.values["links"], vec![" Hello ", "World"]);
 
-        let mut tight = RuntimeLimits::default();
-        tight.max_extract_results = 1;
+        let tight = RuntimeLimits {
+            max_extract_results: 1,
+            ..RuntimeLimits::default()
+        };
         let error = extract(&context(tight), request).unwrap_err();
         assert_eq!(error, RuntimeError::TooLarge);
     }

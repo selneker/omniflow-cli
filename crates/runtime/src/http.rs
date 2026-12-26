@@ -45,8 +45,7 @@ impl HttpClient {
         ctx.check()?;
         ctx.network.validate()?;
         let mut method = request.method.as_str().to_owned();
-        let mut current_url =
-            policy::validate_http_url(&request.url, &ctx.network)?.url;
+        let mut current_url = policy::validate_http_url(&request.url, &ctx.network)?.url;
         let mut headers: Vec<(String, String)> = request
             .headers
             .iter()
@@ -175,29 +174,35 @@ impl HttpClient {
             .build();
 
         let (resolver, denied) = ValidatingResolver::new(ctx.network.clone());
-        let connector = ()
-            .chain(TcpConnector::default())
-            .chain(RustlsConnector::default());
+        let connector = ().chain(TcpConnector::default()).chain(RustlsConnector::default());
         let agent = Agent::with_parts(config, connector, resolver);
         Ok((agent, denied))
     }
 }
 
 fn load_ca_bundle(path: &Path) -> Result<Vec<Certificate<'static>>, RuntimeError> {
-    let metadata =
-        std::fs::metadata(path).map_err(|_| RuntimeError::invalid("ca-bundle", "could not read CA bundle"))?;
+    let metadata = std::fs::metadata(path)
+        .map_err(|_| RuntimeError::invalid("ca-bundle", "could not read CA bundle"))?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_CA_BUNDLE_BYTES {
-        return Err(RuntimeError::invalid("ca-bundle", "CA bundle is not a valid file"));
+        return Err(RuntimeError::invalid(
+            "ca-bundle",
+            "CA bundle is not a valid file",
+        ));
     }
-    let file = File::open(path).map_err(|_| RuntimeError::invalid("ca-bundle", "could not open CA bundle"))?;
+    let file = File::open(path)
+        .map_err(|_| RuntimeError::invalid("ca-bundle", "could not open CA bundle"))?;
     let mut reader = BufReader::new(file);
     let mut certs = Vec::new();
     for item in rustls_pemfile::certs(&mut reader) {
-        let der = item.map_err(|_| RuntimeError::invalid("ca-bundle", "CA bundle contains invalid PEM"))?;
+        let der =
+            item.map_err(|_| RuntimeError::invalid("ca-bundle", "CA bundle contains invalid PEM"))?;
         certs.push(Certificate::from_der(der.as_ref()).to_owned());
     }
     if certs.is_empty() {
-        return Err(RuntimeError::invalid("ca-bundle", "CA bundle contains no certificates"));
+        return Err(RuntimeError::invalid(
+            "ca-bundle",
+            "CA bundle contains no certificates",
+        ));
     }
     Ok(certs)
 }
@@ -315,19 +320,14 @@ fn map_ureq_error(error: UreqError, denied: &AtomicBool, ctx: &ExecContext) -> R
     }
     match error {
         UreqError::Timeout(_) => RuntimeError::transport("timeout", "HTTP request timed out"),
-        UreqError::Tls(_)
-        | UreqError::Rustls(_)
-        | UreqError::Pem(_)
-        | UreqError::TlsRequired => {
+        UreqError::Tls(_) | UreqError::Rustls(_) | UreqError::Pem(_) | UreqError::TlsRequired => {
             RuntimeError::transport("tls", "TLS verification or handshake failed")
         }
         UreqError::BodyExceedsLimit(_) => RuntimeError::TooLarge,
         UreqError::BadUri(_) | UreqError::Http(_) => {
             RuntimeError::invalid("http-request", "invalid HTTP request")
         }
-        UreqError::HostNotFound => {
-            RuntimeError::transport("dns", "host could not be resolved")
-        }
+        UreqError::HostNotFound => RuntimeError::transport("dns", "host could not be resolved"),
         UreqError::Io(error) if is_tls_io_error(&error) => {
             RuntimeError::transport("tls", "TLS verification or handshake failed")
         }
@@ -487,9 +487,11 @@ mod tests {
         let requests = first.join().unwrap();
         drop(requests);
         let target_requests = target.join().unwrap();
-        assert!(target_requests[0]
-            .to_ascii_lowercase()
-            .contains("cookie: sid=abc"));
+        assert!(
+            target_requests[0]
+                .to_ascii_lowercase()
+                .contains("cookie: sid=abc")
+        );
     }
 
     #[test]
@@ -499,7 +501,10 @@ mod tests {
         let blocked_port = blocked_target.local_addr().unwrap().port();
         let (redirector_port, redirector) = serve_sequence(vec![response(
             "302 Found",
-            &[("Location", &format!("http://127.0.0.1:{blocked_port}/blocked"))],
+            &[(
+                "Location",
+                &format!("http://127.0.0.1:{blocked_port}/blocked"),
+            )],
             "",
         )]);
         let (ctx, _) = test_context(loopback_policy(&[redirector_port]));
@@ -584,7 +589,11 @@ mod tests {
         assert!(!format!("{request:?}").contains("super-secret"));
         client.send(&ctx, request).unwrap();
         let requests = server.join().unwrap();
-        assert!(requests[0].to_ascii_lowercase().contains("x-token: super-secret"));
+        assert!(
+            requests[0]
+                .to_ascii_lowercase()
+                .contains("x-token: super-secret")
+        );
     }
 }
 
@@ -592,8 +601,8 @@ mod tests {
 mod tls_tests {
     use super::*;
     use prsocial_contracts::{
-        ArtifactPolicy, CancelSignal, ExecContext, HostRule, HttpMethod, HttpRequest, NetworkPolicy,
-        NetworkScheme, RuntimeLimits,
+        ArtifactPolicy, CancelSignal, ExecContext, HostRule, HttpMethod, HttpRequest,
+        NetworkPolicy, NetworkScheme, RuntimeLimits,
     };
     use std::collections::BTreeSet;
     use std::io::Write as _;

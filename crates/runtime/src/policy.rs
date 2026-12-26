@@ -35,8 +35,8 @@ pub(crate) fn validate_http_url(
     let port = url
         .port_or_known_default()
         .ok_or_else(|| RuntimeError::policy("network-port", "URL port is not permitted"))?;
-    let host = normalized_host(&url)
-        .ok_or_else(|| RuntimeError::invalid("url", "invalid URL host"))?;
+    let host =
+        normalized_host(&url).ok_or_else(|| RuntimeError::invalid("url", "invalid URL host"))?;
     if !policy.allows_endpoint(scheme, &host, port) {
         return Err(RuntimeError::policy(
             "network-policy",
@@ -80,8 +80,8 @@ pub(crate) fn validate_browser_url(
         "http" | "ws" => 80,
         _ => 443,
     });
-    let host = normalized_host(&url)
-        .ok_or_else(|| RuntimeError::invalid("url", "invalid URL host"))?;
+    let host =
+        normalized_host(&url).ok_or_else(|| RuntimeError::invalid("url", "invalid URL host"))?;
     if !policy.allows_endpoint(scheme, &host, port) {
         return Err(RuntimeError::policy(
             "network-policy",

@@ -118,7 +118,8 @@ fn env_path(key: &str) -> Option<PathBuf> {
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), RuntimeError> {
-    fs::create_dir_all(dir).map_err(|e| platform_error(format!("create {}: {e}", dir.display())))?;
+    fs::create_dir_all(dir)
+        .map_err(|e| platform_error(format!("create {}: {e}", dir.display())))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -23,8 +23,9 @@ impl CookieSession {
         if snapshot.as_bytes().is_empty() {
             return Ok(Self::new());
         }
-        let store = cookie_store::serde::json::load_all(Cursor::new(snapshot.as_bytes()))
-            .map_err(|_| RuntimeError::protocol("session-snapshot", "stored session snapshot is invalid"))?;
+        let store = cookie_store::serde::json::load_all(Cursor::new(snapshot.as_bytes())).map_err(
+            |_| RuntimeError::protocol("session-snapshot", "stored session snapshot is invalid"),
+        )?;
         Ok(Self { store })
     }
 
