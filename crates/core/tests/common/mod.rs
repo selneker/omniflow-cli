@@ -5,9 +5,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use prsocial_contracts::{
-    ArtifactKind, ArtifactRef, BrowserNavigateRequest, BrowserNavigation, BrowserSession,
-    ExtractRequest, ExtractResponse, Header, HostRule, HttpMethod, HttpRequest, HttpResponse,
-    NetworkPolicy, NetworkScheme, Runtime, RuntimeError, SessionSnapshot, TrustedNetworkConfig,
+    ArtifactKind, ArtifactRef, BrowserCapabilities, BrowserClickRequest, BrowserExtractMode,
+    BrowserExtractRequest, BrowserExtractResponse, BrowserFillRequest, BrowserNavigateRequest,
+    BrowserNavigation, BrowserOperation, BrowserPressRequest, BrowserSession, BrowserWaitRequest,
+    BrowserWaitResult, ExtractRequest, ExtractResponse, Header, HostRule, HttpMethod, HttpRequest,
+    HttpResponse, NetworkPolicy, NetworkScheme, Runtime, RuntimeError, SessionSnapshot,
+    TrustedNetworkConfig,
 };
 use prsocial_core::{
     Core, CoreConfig, EnqueueTask, ExecutionRecord, RunSummary, Task, Worker, WorkflowDefinition,
@@ -95,14 +98,27 @@ pub struct MockRuntime {
     http_queue: Mutex<VecDeque<Result<HttpResponse, RuntimeError>>>,
     extract_result: Mutex<Option<Result<ExtractResponse, RuntimeError>>>,
     navigate_result: Mutex<Result<BrowserNavigation, RuntimeError>>,
+    click_result: Mutex<Result<(), RuntimeError>>,
+    fill_result: Mutex<Result<(), RuntimeError>>,
+    press_result: Mutex<Result<(), RuntimeError>>,
+    wait_result: Mutex<Result<BrowserWaitResult, RuntimeError>>,
+    browser_extract_result: Mutex<Option<Result<BrowserExtractResponse, RuntimeError>>>,
+    wait_delay_ms: Mutex<u64>,
+    browser_action_hook: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     screenshot_plan: Mutex<Option<Result<ScreenshotPlan, RuntimeError>>>,
     snapshot_result: Mutex<Result<SessionSnapshot, RuntimeError>>,
     close_result: Mutex<Result<(), RuntimeError>>,
     http_requests: Mutex<Vec<HttpRequest>>,
     extract_requests: Mutex<Vec<ExtractRequest>>,
+    click_requests: Mutex<Vec<BrowserClickRequest>>,
+    fill_requests: Mutex<Vec<BrowserFillRequest>>,
+    press_requests: Mutex<Vec<BrowserPressRequest>>,
+    wait_requests: Mutex<Vec<BrowserWaitRequest>>,
+    browser_extract_requests: Mutex<Vec<BrowserExtractRequest>>,
     browser_urls: Mutex<Vec<String>>,
     opened_snapshots: Mutex<Vec<Option<Vec<u8>>>>,
     networks: Mutex<Vec<NetworkPolicy>>,
+    browser_action_networks: Mutex<Vec<NetworkPolicy>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -124,6 +140,13 @@ impl MockRuntime {
                 status: Some(200),
                 title: Some("Example".to_owned()),
             })),
+            click_result: Mutex::new(Ok(())),
+            fill_result: Mutex::new(Ok(())),
+            press_result: Mutex::new(Ok(())),
+            wait_result: Mutex::new(Ok(BrowserWaitResult { satisfied: true })),
+            browser_extract_result: Mutex::new(None),
+            wait_delay_ms: Mutex::new(0),
+            browser_action_hook: Mutex::new(None),
             screenshot_plan: Mutex::new(None),
             snapshot_result: Mutex::new(Ok(
                 SessionSnapshot::from_bytes(b"snapshot-v1".to_vec()).unwrap()
@@ -131,9 +154,15 @@ impl MockRuntime {
             close_result: Mutex::new(Ok(())),
             http_requests: Mutex::new(Vec::new()),
             extract_requests: Mutex::new(Vec::new()),
+            click_requests: Mutex::new(Vec::new()),
+            fill_requests: Mutex::new(Vec::new()),
+            press_requests: Mutex::new(Vec::new()),
+            wait_requests: Mutex::new(Vec::new()),
+            browser_extract_requests: Mutex::new(Vec::new()),
             browser_urls: Mutex::new(Vec::new()),
             opened_snapshots: Mutex::new(Vec::new()),
             networks: Mutex::new(Vec::new()),
+            browser_action_networks: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -158,6 +187,34 @@ impl MockRuntime {
         *self.navigate_result.lock().unwrap() = result;
     }
 
+    pub fn set_click(&self, result: Result<(), RuntimeError>) {
+        *self.click_result.lock().unwrap() = result;
+    }
+
+    pub fn set_fill(&self, result: Result<(), RuntimeError>) {
+        *self.fill_result.lock().unwrap() = result;
+    }
+
+    pub fn set_press(&self, result: Result<(), RuntimeError>) {
+        *self.press_result.lock().unwrap() = result;
+    }
+
+    pub fn set_wait(&self, result: Result<BrowserWaitResult, RuntimeError>) {
+        *self.wait_result.lock().unwrap() = result;
+    }
+
+    pub fn set_browser_extract(&self, result: Result<BrowserExtractResponse, RuntimeError>) {
+        *self.browser_extract_result.lock().unwrap() = Some(result);
+    }
+
+    pub fn set_wait_delay_ms(&self, delay_ms: u64) {
+        *self.wait_delay_ms.lock().unwrap() = delay_ms;
+    }
+
+    pub fn set_browser_action_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.browser_action_hook.lock().unwrap() = Some(std::sync::Arc::new(hook));
+    }
+
     pub fn set_screenshot(&self, result: Result<ScreenshotPlan, RuntimeError>) {
         *self.screenshot_plan.lock().unwrap() = Some(result);
     }
@@ -178,6 +235,30 @@ impl MockRuntime {
         self.extract_requests.lock().unwrap().clone()
     }
 
+    pub fn click_requests(&self) -> Vec<BrowserClickRequest> {
+        self.click_requests.lock().unwrap().clone()
+    }
+
+    pub fn fill_requests(&self) -> Vec<BrowserFillRequest> {
+        self.fill_requests.lock().unwrap().clone()
+    }
+
+    pub fn press_requests(&self) -> Vec<BrowserPressRequest> {
+        self.press_requests.lock().unwrap().clone()
+    }
+
+    pub fn wait_requests(&self) -> Vec<BrowserWaitRequest> {
+        self.wait_requests.lock().unwrap().clone()
+    }
+
+    pub fn browser_extract_requests(&self) -> Vec<BrowserExtractRequest> {
+        self.browser_extract_requests.lock().unwrap().clone()
+    }
+
+    pub fn browser_action_networks(&self) -> Vec<NetworkPolicy> {
+        self.browser_action_networks.lock().unwrap().clone()
+    }
+
     pub fn browser_urls(&self) -> Vec<String> {
         self.browser_urls.lock().unwrap().clone()
     }
@@ -192,6 +273,13 @@ impl MockRuntime {
 
     pub fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
+    }
+
+    fn run_browser_action_hook(&self) {
+        let hook = self.browser_action_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 
@@ -244,6 +332,35 @@ impl Runtime for MockRuntime {
         }
     }
 
+    fn browser_capabilities(&self) -> BrowserCapabilities {
+        BrowserCapabilities {
+            available: true,
+            network_policy_enforced: true,
+            operations: [
+                BrowserOperation::Open,
+                BrowserOperation::Navigate,
+                BrowserOperation::Click,
+                BrowserOperation::Fill,
+                BrowserOperation::Press,
+                BrowserOperation::WaitFor,
+                BrowserOperation::Extract,
+                BrowserOperation::Screenshot,
+                BrowserOperation::Snapshot,
+                BrowserOperation::Close,
+            ]
+            .into_iter()
+            .collect(),
+            extract_modes: [
+                BrowserExtractMode::Text,
+                BrowserExtractMode::Html,
+                BrowserExtractMode::Value,
+                BrowserExtractMode::Attribute,
+            ]
+            .into_iter()
+            .collect(),
+        }
+    }
+
     fn browser_open(
         &self,
         ctx: &prsocial_contracts::ExecContext,
@@ -272,6 +389,134 @@ impl Runtime for MockRuntime {
             .unwrap()
             .push("browser_navigate".to_owned());
         self.navigate_result.lock().unwrap().clone()
+    }
+
+    fn browser_click(
+        &self,
+        ctx: &prsocial_contracts::ExecContext,
+        _session: &BrowserSession,
+        request: BrowserClickRequest,
+    ) -> Result<(), RuntimeError> {
+        ctx.check()?;
+        self.click_requests.lock().unwrap().push(request);
+        self.browser_action_networks
+            .lock()
+            .unwrap()
+            .push(ctx.network.clone());
+        self.calls.lock().unwrap().push("browser_click".to_owned());
+        self.run_browser_action_hook();
+        self.click_result.lock().unwrap().clone()
+    }
+
+    fn browser_fill(
+        &self,
+        ctx: &prsocial_contracts::ExecContext,
+        _session: &BrowserSession,
+        request: BrowserFillRequest,
+    ) -> Result<(), RuntimeError> {
+        ctx.check()?;
+        self.fill_requests.lock().unwrap().push(request);
+        self.browser_action_networks
+            .lock()
+            .unwrap()
+            .push(ctx.network.clone());
+        self.calls.lock().unwrap().push("browser_fill".to_owned());
+        self.run_browser_action_hook();
+        self.fill_result.lock().unwrap().clone()
+    }
+
+    fn browser_press(
+        &self,
+        ctx: &prsocial_contracts::ExecContext,
+        _session: &BrowserSession,
+        request: BrowserPressRequest,
+    ) -> Result<(), RuntimeError> {
+        ctx.check()?;
+        self.press_requests.lock().unwrap().push(request);
+        self.browser_action_networks
+            .lock()
+            .unwrap()
+            .push(ctx.network.clone());
+        self.calls.lock().unwrap().push("browser_press".to_owned());
+        self.run_browser_action_hook();
+        self.press_result.lock().unwrap().clone()
+    }
+
+    fn browser_wait_for(
+        &self,
+        ctx: &prsocial_contracts::ExecContext,
+        _session: &BrowserSession,
+        request: BrowserWaitRequest,
+    ) -> Result<BrowserWaitResult, RuntimeError> {
+        ctx.check()?;
+        self.wait_requests.lock().unwrap().push(request);
+        self.browser_action_networks
+            .lock()
+            .unwrap()
+            .push(ctx.network.clone());
+        self.calls
+            .lock()
+            .unwrap()
+            .push("browser_wait_for".to_owned());
+        self.run_browser_action_hook();
+        let delay_ms = *self.wait_delay_ms.lock().unwrap();
+        if delay_ms > 0 {
+            let target = Instant::now() + Duration::from_millis(delay_ms);
+            loop {
+                ctx.check()?;
+                let now = Instant::now();
+                if now >= target {
+                    break;
+                }
+                let until_target = target.saturating_duration_since(now);
+                let until_deadline = ctx.remaining();
+                if until_deadline.is_zero() {
+                    return Err(RuntimeError::DeadlineExceeded);
+                }
+                std::thread::sleep(
+                    until_target
+                        .min(until_deadline)
+                        .min(Duration::from_millis(5)),
+                );
+            }
+        }
+        ctx.check()?;
+        self.wait_result.lock().unwrap().clone()
+    }
+
+    fn browser_extract(
+        &self,
+        ctx: &prsocial_contracts::ExecContext,
+        _session: &BrowserSession,
+        request: BrowserExtractRequest,
+    ) -> Result<BrowserExtractResponse, RuntimeError> {
+        ctx.check()?;
+        self.browser_extract_requests
+            .lock()
+            .unwrap()
+            .push(request.clone());
+        self.browser_action_networks
+            .lock()
+            .unwrap()
+            .push(ctx.network.clone());
+        self.calls
+            .lock()
+            .unwrap()
+            .push("browser_extract".to_owned());
+        self.run_browser_action_hook();
+        ctx.check()?;
+        if let Some(result) = self.browser_extract_result.lock().unwrap().take() {
+            return result;
+        }
+        let values = request
+            .rules
+            .into_iter()
+            .map(|rule| {
+                let value = format!("{}:{}", rule.name, rule.selector);
+                (rule.name, vec![value])
+            })
+            .collect();
+        Ok(BrowserExtractResponse { values })
     }
 
     fn browser_screenshot(

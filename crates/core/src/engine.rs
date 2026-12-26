@@ -1,10 +1,13 @@
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use prsocial_contracts::{
-    ArtifactRef, BrowserNavigateRequest, CancelSignal, ExecContext, ExtractRequest, ExtractRule,
+    ArtifactRef, BrowserClickRequest, BrowserExtractRequest, BrowserExtractRule,
+    BrowserFillRequest, BrowserNavigateRequest, BrowserPressRequest, BrowserSession,
+    BrowserWaitRequest, BrowserWaitTarget, CancelSignal, ExecContext, ExtractRequest, ExtractRule,
     Header, HttpRequest, Runtime, RuntimeError, RuntimeLimits, SessionSnapshot,
 };
 use rusqlite::Connection;
@@ -426,6 +429,131 @@ impl<'a> Worker<'a> {
         }
     }
 
+    fn execute_browser_actions(
+        &mut self,
+        browser_step: &BrowserStep,
+        step_id: &str,
+        ctx: &ExecContext,
+        session: &BrowserSession,
+        context: &TemplateContext,
+    ) -> CoreResult<Option<Value>> {
+        let mut values = BTreeMap::new();
+        let mut first = serde_json::Map::new();
+        let mut total_results = 0usize;
+        let mut extracted = false;
+        for action in &browser_step.actions {
+            ctx.check()?;
+            match action {
+                crate::workflow::BrowserAction::Click(action) => {
+                    let selector = render_template(&action.selector, context, self.secrets)?
+                        .expose()
+                        .to_owned();
+                    let request = BrowserClickRequest { selector };
+                    request.validate()?;
+                    self.runtime.browser_click(ctx, session, request)?;
+                    ctx.check()?;
+                }
+                crate::workflow::BrowserAction::Fill(action) => {
+                    let selector = render_template(&action.selector, context, self.secrets)?
+                        .expose()
+                        .to_owned();
+                    let value =
+                        render_template(&action.value, context, self.secrets)?.into_secret_string();
+                    let request = BrowserFillRequest { selector, value };
+                    request.validate()?;
+                    self.runtime.browser_fill(ctx, session, request)?;
+                    ctx.check()?;
+                }
+                crate::workflow::BrowserAction::Press(action) => {
+                    let selector = match &action.selector {
+                        Some(selector) => Some(
+                            render_template(selector, context, self.secrets)?
+                                .expose()
+                                .to_owned(),
+                        ),
+                        None => None,
+                    };
+                    let request = BrowserPressRequest {
+                        key: action.key.clone(),
+                        modifiers: action.modifiers.iter().copied().map(Into::into).collect(),
+                        selector,
+                    };
+                    request.validate()?;
+                    self.runtime.browser_press(ctx, session, request)?;
+                    ctx.check()?;
+                }
+                crate::workflow::BrowserAction::Wait(action) => {
+                    let target = match &action.target {
+                        crate::workflow::BrowserWaitTarget::Selector(target) => {
+                            BrowserWaitTarget::Selector(
+                                render_template(&target.selector, context, self.secrets)?
+                                    .expose()
+                                    .to_owned(),
+                            )
+                        }
+                        crate::workflow::BrowserWaitTarget::Navigation => {
+                            BrowserWaitTarget::Navigation
+                        }
+                    };
+                    let request = BrowserWaitRequest {
+                        target,
+                        condition: action.condition.into(),
+                        timeout_ms: action.timeout_ms,
+                    };
+                    request.validate()?;
+                    let result = self.runtime.browser_wait_for(ctx, session, request)?;
+                    ctx.check()?;
+                    if !result.satisfied {
+                        return Err(CoreError::Assertion(format!(
+                            "browser wait timed out in step '{step_id}'"
+                        )));
+                    }
+                }
+                crate::workflow::BrowserAction::Extract(action) => {
+                    let mut rules = Vec::with_capacity(action.rules.len());
+                    for rule in &action.rules {
+                        let selector = render_template(&rule.selector, context, self.secrets)?
+                            .expose()
+                            .to_owned();
+                        rules.push(BrowserExtractRule {
+                            name: rule.name.clone(),
+                            selector,
+                            mode: rule.mode.into(),
+                            attribute: rule.attribute.clone(),
+                        });
+                    }
+                    let request = BrowserExtractRequest { rules };
+                    request.validate()?;
+                    let response = self.runtime.browser_extract(ctx, session, request)?;
+                    ctx.check()?;
+                    extracted = true;
+                    for (name, rule_values) in response.values {
+                        total_results = total_results.saturating_add(rule_values.len());
+                        if total_results > ctx.limits.max_extract_results {
+                            return Err(CoreError::Runtime(RuntimeError::TooLarge));
+                        }
+                        for value in &rule_values {
+                            if value.len() > ctx.limits.max_extract_value_bytes {
+                                return Err(CoreError::Runtime(RuntimeError::TooLarge));
+                            }
+                        }
+                        first.insert(
+                            name.clone(),
+                            Value::String(rule_values.first().cloned().unwrap_or_default()),
+                        );
+                        values.insert(name, rule_values);
+                    }
+                }
+            }
+        }
+        Ok(extracted.then(|| {
+            json!({
+                "values": values,
+                "first": first,
+            })
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_browser_step(
         &mut self,
@@ -454,6 +582,8 @@ impl<'a> Worker<'a> {
             let navigation =
                 self.runtime
                     .browser_navigate(ctx, &session, BrowserNavigateRequest { url })?;
+            let extract =
+                self.execute_browser_actions(browser_step, &step.id, ctx, &session, context)?;
             let screenshot = if browser_step.screenshot {
                 let artifact: ArtifactRef = self.runtime.browser_screenshot(ctx, &session)?;
                 let meta = self.core.record_artifact(
@@ -490,13 +620,19 @@ impl<'a> Worker<'a> {
                     ));
                 }
             }
-            Ok(json!({
+            let mut output = json!({
                 "step": step.id,
                 "final_url": navigation.final_url,
                 "status": navigation.status,
                 "title": navigation.title,
                 "screenshot": screenshot,
-            }))
+            });
+            if let Some(extract) = extract
+                && let Value::Object(map) = &mut output
+            {
+                map.insert("extract".to_owned(), extract);
+            }
+            Ok(output)
         })();
         let close_result = self.runtime.browser_close(ctx, &session);
         match (result, close_result) {

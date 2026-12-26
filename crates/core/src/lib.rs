@@ -23,6 +23,9 @@ pub use template::{
     render_template,
 };
 pub use workflow::{
-    AssertStep, BrowserStep, ExtractRuleSpec, ExtractStep, HttpMethodName, HttpStep, SleepStep,
-    StepAction, StepDefinition, WorkflowDefinition,
+    AssertStep, BrowserAction, BrowserClickAction, BrowserExtractAction, BrowserExtractMode,
+    BrowserExtractRuleSpec, BrowserFillAction, BrowserKeyModifier, BrowserPressAction,
+    BrowserSelectorTarget, BrowserStep, BrowserWaitAction, BrowserWaitCondition, BrowserWaitTarget,
+    ExtractRuleSpec, ExtractStep, HttpMethodName, HttpStep, SleepStep, StepAction, StepDefinition,
+    WorkflowDefinition,
 };
