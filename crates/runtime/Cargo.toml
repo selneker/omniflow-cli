@@ -1,0 +1,31 @@
+[package]
+name = "prsocial-runtime"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Local-first HTTP, HTML, browser and platform runtime for PR.SOCIAL CLI"
+publish = false
+
+[dependencies]
+prsocial-contracts = { path = "../contracts" }
+ureq = { version = "=3.6.0", default-features = false, features = [
+    "rustls-no-provider",
+    "rustls-webpki-roots",
+    "gzip",
+    "charset",
+] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+cookie_store = { version = "0.22", features = ["serde", "serde_json"] }
+scraper = "0.29"
+encoding_rs = "0.8"
+url = "2"
+serde_json = "1"
+headless_chrome = "1.0.22"
+tempfile = "3"
+libc = "0.2"
+log = "0.4"
+
+[dev-dependencies]
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
