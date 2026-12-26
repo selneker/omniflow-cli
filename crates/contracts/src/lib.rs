@@ -24,11 +24,11 @@ pub use network::{
 };
 pub use runtime::{
     BrowserCapabilities, BrowserClickRequest, BrowserExtractMode, BrowserExtractRequest,
-    BrowserExtractResponse, BrowserExtractRule, BrowserFillRequest, BrowserKeyModifier,
-    BrowserNavigateRequest, BrowserNavigation, BrowserOperation, BrowserPressRequest,
-    BrowserSession, BrowserWaitCondition, BrowserWaitRequest, BrowserWaitResult, BrowserWaitTarget,
-    ExtractRequest, ExtractResponse, ExtractRule, Header, HttpMethod, HttpRequest, HttpResponse,
-    Runtime,
+    BrowserExtractResponse, BrowserExtractRule, BrowserFillRequest, BrowserHttpsEnforcement,
+    BrowserKeyModifier, BrowserNavigateRequest, BrowserNavigation, BrowserNetworkEnforcement,
+    BrowserOperation, BrowserPressRequest, BrowserSchemeEnforcement, BrowserSession,
+    BrowserWaitCondition, BrowserWaitRequest, BrowserWaitResult, BrowserWaitTarget, ExtractRequest,
+    ExtractResponse, ExtractRule, Header, HttpMethod, HttpRequest, HttpResponse, Runtime,
 };
 pub use secret::{SecretBytes, SecretString};
 pub use session::{MAX_SESSION_SNAPSHOT_BYTES, SessionSnapshot};

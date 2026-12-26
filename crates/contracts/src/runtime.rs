@@ -146,15 +146,149 @@ pub enum BrowserExtractMode {
     Attribute,
 }
 
+/// Network-policy guarantees enforced for browser HTTP/WS traffic.
+/// Every field is fail-closed (`false` by default) and independent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BrowserSchemeEnforcement {
+    /// Every `http`/`ws` connection destination is checked against the
+    /// effective `NetworkPolicy` and resolved-IP rules before connecting.
+    pub destination: bool,
+    /// Every HTTP response body is bounded by
+    /// `NetworkPolicy::max_response_bytes` after content decoding, per
+    /// response. WebSocket messages and frames are not HTTP response bodies
+    /// and are not covered.
+    pub response_size: bool,
+    /// Every HTTP redirect chain is bounded by `NetworkPolicy::max_redirects`.
+    /// WebSocket exchanges are not HTTP redirect chains and are not covered.
+    pub redirect_limit: bool,
+}
+
+/// Network-policy guarantees enforced for browser HTTPS/WSS traffic.
+/// Every field is fail-closed (`false` by default) and independent.
+/// Opaque CONNECT does not provide access to encrypted payloads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BrowserHttpsEnforcement {
+    /// Every CONNECT tunnel endpoint (host, port, TLS-bearing scheme policy,
+    /// and resolved IP/private-address rules) is checked before connecting.
+    /// This authorizes CONNECT tunnel endpoints only; it does not authorize
+    /// individual logical HTTPS or WSS requests carried inside the tunnel and
+    /// does not imply `origin_destination`. Opaque CONNECT cannot inspect
+    /// encrypted payloads.
+    pub connect_authority: bool,
+    /// Every logical HTTPS and WSS origin request is authorized against the
+    /// effective `NetworkPolicy` before it is sent, including requests reusing
+    /// an existing CONNECT/TLS connection through HTTP/2 connection coalescing.
+    /// This requires `connect_authority` and must remain false when it cannot
+    /// be proven without TLS interception.
+    pub origin_destination: bool,
+    /// Every HTTPS HTTP response body is bounded by
+    /// `NetworkPolicy::max_response_bytes` after content decoding, per
+    /// response. WSS messages and frames are not HTTP response bodies and are
+    /// not covered.
+    pub response_size: bool,
+    /// Every HTTPS HTTP redirect chain is bounded by
+    /// `NetworkPolicy::max_redirects`. WSS exchanges are not HTTP redirect
+    /// chains and are not covered.
+    pub redirect_limit: bool,
+}
+
+/// Per-scheme browser network-policy guarantees. Partial guarantees are
+/// explicit and never imply broader guarantees.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BrowserNetworkEnforcement {
+    pub http: BrowserSchemeEnforcement,
+    pub https: BrowserHttpsEnforcement,
+}
+
+impl BrowserNetworkEnforcement {
+    /// Compatibility definition of `BrowserCapabilities::network_policy_enforced`.
+    /// CONNECT authority alone is insufficient.
+    pub fn legacy_network_policy_enforced(&self) -> bool {
+        self.http.destination && self.https.origin_destination
+    }
+}
+
 /// Browser support reported without launching a browser or performing I/O.
-/// `network_policy_enforced` may only be true when every navigation, including
-/// click- and press-induced navigation, is checked against `ExecContext::network`.
+///
+/// If `available` is false, every enforcement flag must be false and
+/// `operations`/`extract_modes` must be empty. A browser binary existing does
+/// not establish enforcement; each guarantee is advertised only when proven.
+/// Response-size and redirect-limit flags are independent of destination
+/// enforcement. Use [`BrowserCapabilities::try_new`] to derive the legacy alias
+/// and enforce these invariants, or [`BrowserCapabilities::validate`] to check
+/// an existing value.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BrowserCapabilities {
     pub available: bool,
+    /// Compatibility alias equal to
+    /// `network_enforcement.legacy_network_policy_enforced()`:
+    /// `http.destination && https.origin_destination`. It does not imply
+    /// response-size or redirect-limit enforcement, and CONNECT authority
+    /// alone does not make it true.
     pub network_policy_enforced: bool,
+    pub network_enforcement: BrowserNetworkEnforcement,
     pub operations: BTreeSet<BrowserOperation>,
     pub extract_modes: BTreeSet<BrowserExtractMode>,
+}
+
+impl BrowserCapabilities {
+    /// Builds validated capabilities, deriving `network_policy_enforced` from
+    /// the per-scheme enforcement flags.
+    pub fn try_new(
+        available: bool,
+        network_enforcement: BrowserNetworkEnforcement,
+        operations: BTreeSet<BrowserOperation>,
+        extract_modes: BTreeSet<BrowserExtractMode>,
+    ) -> Result<Self, RuntimeError> {
+        let capabilities = Self {
+            available,
+            network_policy_enforced: network_enforcement.legacy_network_policy_enforced(),
+            network_enforcement,
+            operations,
+            extract_modes,
+        };
+        capabilities.validate()?;
+        Ok(capabilities)
+    }
+
+    /// Rejects inconsistent capability declarations.
+    pub fn validate(&self) -> Result<(), RuntimeError> {
+        let enforcement = self.network_enforcement;
+        if self.network_policy_enforced != enforcement.legacy_network_policy_enforced() {
+            return Err(RuntimeError::invalid(
+                "browser-capabilities",
+                "legacy network_policy_enforced does not match per-scheme enforcement",
+            ));
+        }
+        if enforcement.https.origin_destination && !enforcement.https.connect_authority {
+            return Err(RuntimeError::invalid(
+                "browser-capabilities",
+                "HTTPS origin_destination requires connect_authority",
+            ));
+        }
+        let any_enforcement = enforcement.http.destination
+            || enforcement.http.response_size
+            || enforcement.http.redirect_limit
+            || enforcement.https.connect_authority
+            || enforcement.https.origin_destination
+            || enforcement.https.response_size
+            || enforcement.https.redirect_limit;
+        if !self.available {
+            if any_enforcement {
+                return Err(RuntimeError::invalid(
+                    "browser-capabilities",
+                    "unavailable browser cannot advertise network enforcement",
+                ));
+            }
+            if !self.operations.is_empty() || !self.extract_modes.is_empty() {
+                return Err(RuntimeError::invalid(
+                    "browser-capabilities",
+                    "unavailable browser cannot advertise operations or extraction modes",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Clicks exactly one matching element. Zero or multiple matches return
