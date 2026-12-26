@@ -1251,4 +1251,73 @@ mod cancellation_unit_tests {
             RuntimeError::TooLarge
         );
     }
+    #[test]
+    fn artifact_write_enforces_file_total_count_and_directory_confinement() {
+        use super::write_artifact;
+        let dir = tempfile::tempdir().unwrap();
+        let base = context(
+            dir.path(),
+            Instant::now() + Duration::from_secs(5),
+            CancelSignal::never(),
+            RuntimeLimits::default(),
+        );
+        assert_eq!(
+            write_artifact(&base, b"abc", "png").unwrap(),
+            "screenshot-0.png"
+        );
+        assert_eq!(
+            write_artifact(&base, b"def", "png").unwrap(),
+            "screenshot-1.png"
+        );
+
+        let mut too_many = base.clone();
+        too_many.artifacts.max_files = 1;
+        assert_eq!(
+            write_artifact(&too_many, b"ghi", "png").unwrap_err(),
+            RuntimeError::TooLarge
+        );
+        assert!(!dir.path().join("screenshot-2.png").exists());
+
+        let mut too_large = base.clone();
+        too_large.artifacts.max_total_bytes = 7;
+        assert_eq!(
+            write_artifact(&too_large, b"abcd", "png").unwrap_err(),
+            RuntimeError::TooLarge
+        );
+        assert!(!dir.path().join("screenshot-2.png").exists());
+
+        let mut too_big_file = base.clone();
+        too_big_file.artifacts.max_file_bytes = 2;
+        assert_eq!(
+            write_artifact(&too_big_file, b"abc", "png").unwrap_err(),
+            RuntimeError::TooLarge
+        );
+
+        let mut missing_dir = base.clone();
+        missing_dir.artifacts.execution_dir = dir.path().join("missing");
+        assert!(matches!(
+            write_artifact(&missing_dir, b"abc", "png").unwrap_err(),
+            RuntimeError::InvalidInput { .. }
+        ));
+    }
+
+    #[test]
+    fn artifact_write_does_not_follow_existing_symlink_target() {
+        use super::write_artifact;
+        let dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().join("outside.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.path().join("screenshot-0.png")).unwrap();
+        let ctx = context(
+            dir.path(),
+            Instant::now() + Duration::from_secs(5),
+            CancelSignal::never(),
+            RuntimeLimits::default(),
+        );
+        let name = write_artifact(&ctx, b"inside", "png").unwrap();
+        assert_eq!(name, "screenshot-1.png");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+        assert_eq!(std::fs::read(dir.path().join(&name)).unwrap(), b"inside");
+    }
 }
