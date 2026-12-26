@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 
 use prsocial_contracts::{
     ArtifactRef, BrowserCapabilities, BrowserClickRequest, BrowserExtractMode,
-    BrowserExtractRequest, BrowserExtractResponse, BrowserFillRequest, BrowserNavigateRequest,
-    BrowserNavigation, BrowserOperation, BrowserPressRequest, BrowserSession, BrowserWaitRequest,
+    BrowserExtractRequest, BrowserExtractResponse, BrowserFillRequest, BrowserHttpsEnforcement,
+    BrowserNavigateRequest, BrowserNavigation, BrowserNetworkEnforcement, BrowserOperation,
+    BrowserPressRequest, BrowserSchemeEnforcement, BrowserSession, BrowserWaitRequest,
     BrowserWaitResult, ExecContext, ExtractRequest, ExtractResponse, HttpRequest, HttpResponse,
     Runtime as RuntimeApi, RuntimeError, SessionSnapshot,
 };
@@ -115,10 +116,26 @@ impl RuntimeApi for RuntimeHost {
         if self.browser_probe.is_none() || !self.browser_enforcement_verified {
             return BrowserCapabilities::default();
         }
-        BrowserCapabilities {
-            available: true,
-            network_policy_enforced: true,
-            operations: BTreeSet::from([
+        // Test-only enforcement proves destination checks for HTTP/WS and CONNECT
+        // tunnel authority. It does not prove decoded response-size limits,
+        // HTTPS origin authorization, or complete redirect-chain limits.
+        let enforcement = BrowserNetworkEnforcement {
+            http: BrowserSchemeEnforcement {
+                destination: true,
+                response_size: false,
+                redirect_limit: false,
+            },
+            https: BrowserHttpsEnforcement {
+                connect_authority: true,
+                origin_destination: false,
+                response_size: false,
+                redirect_limit: false,
+            },
+        };
+        BrowserCapabilities::try_new(
+            true,
+            enforcement,
+            BTreeSet::from([
                 BrowserOperation::Open,
                 BrowserOperation::Navigate,
                 BrowserOperation::Click,
@@ -130,13 +147,14 @@ impl RuntimeApi for RuntimeHost {
                 BrowserOperation::Snapshot,
                 BrowserOperation::Close,
             ]),
-            extract_modes: BTreeSet::from([
+            BTreeSet::from([
                 BrowserExtractMode::Text,
                 BrowserExtractMode::Html,
                 BrowserExtractMode::Value,
                 BrowserExtractMode::Attribute,
             ]),
-        }
+        )
+        .unwrap_or_default()
     }
 
     fn browser_open(

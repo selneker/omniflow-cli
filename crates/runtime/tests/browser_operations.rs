@@ -820,6 +820,7 @@ fn browser_capabilities_cancellation_deadline_and_cleanup() {
     assert!(!caps.network_policy_enforced);
     assert!(caps.operations.is_empty());
     assert!(caps.extract_modes.is_empty());
+    caps.validate().unwrap();
 
     let fixture = Fixture::start();
     let artifact_dir = tempfile::tempdir().unwrap();
@@ -835,6 +836,7 @@ fn browser_capabilities_cancellation_deadline_and_cleanup() {
     assert!(!production_caps.network_policy_enforced);
     assert!(production_caps.operations.is_empty());
     assert!(production_caps.extract_modes.is_empty());
+    production_caps.validate().unwrap();
     let production_ctx = context(
         policy.clone(),
         artifact_dir.path(),
@@ -849,7 +851,15 @@ fn browser_capabilities_cancellation_deadline_and_cleanup() {
     let host = host(chrome);
     let caps = host.browser_capabilities();
     assert!(caps.available);
-    assert!(caps.network_policy_enforced);
+    assert!(!caps.network_policy_enforced);
+    assert!(caps.network_enforcement.http.destination);
+    assert!(!caps.network_enforcement.http.response_size);
+    assert!(!caps.network_enforcement.http.redirect_limit);
+    assert!(caps.network_enforcement.https.connect_authority);
+    assert!(!caps.network_enforcement.https.origin_destination);
+    assert!(!caps.network_enforcement.https.response_size);
+    assert!(!caps.network_enforcement.https.redirect_limit);
+    caps.validate().unwrap();
     assert_eq!(caps.operations.len(), 10);
     for operation in [
         BrowserOperation::Open,

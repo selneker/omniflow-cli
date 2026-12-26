@@ -36,7 +36,15 @@ fn browser_capabilities_probe_is_bounded_and_never_launch_browser_on_report() {
     fs::remove_file(&marker).unwrap();
     let caps = host.browser_capabilities();
     assert!(caps.available);
-    assert!(caps.network_policy_enforced);
+    assert!(!caps.network_policy_enforced);
+    assert!(caps.network_enforcement.http.destination);
+    assert!(!caps.network_enforcement.http.response_size);
+    assert!(!caps.network_enforcement.http.redirect_limit);
+    assert!(caps.network_enforcement.https.connect_authority);
+    assert!(!caps.network_enforcement.https.origin_destination);
+    assert!(!caps.network_enforcement.https.response_size);
+    assert!(!caps.network_enforcement.https.redirect_limit);
+    caps.validate().unwrap();
     assert_eq!(caps.operations.len(), 10);
     assert_eq!(caps.extract_modes.len(), 4);
     assert!(!marker.exists(), "capabilities must not invoke the browser");
@@ -62,6 +70,7 @@ fn browser_capabilities_probe_is_bounded_and_never_launch_browser_on_report() {
     assert!(!caps.network_policy_enforced);
     assert!(caps.operations.is_empty());
     assert!(caps.extract_modes.is_empty());
+    caps.validate().unwrap();
     assert_eq!(
         unavailable.browser_open(&ctx, None).unwrap_err(),
         RuntimeError::Unsupported
