@@ -1,0 +1,320 @@
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use prsocial_contracts::{
+    ArtifactPolicy, ArtifactRef, ArtifactKind, CancelSignal, ExecContext, HostRule, HttpMethod,
+    HttpRequest, MAX_ARTIFACT_BYTES, MAX_SESSION_SNAPSHOT_BYTES, NetworkPolicy, NetworkScheme,
+    Runtime, RuntimeError, RuntimeLimits, SecretBytes, SecretString, SessionSnapshot,
+    TrustedNetworkConfig, WorkflowNetworkConstraints, is_safe_artifact_file_name,
+};
+
+fn artifact_policy() -> ArtifactPolicy {
+    ArtifactPolicy::new(std::env::temp_dir().join("prsocial-contract-test")).unwrap()
+}
+
+fn https_policy(host: &str) -> NetworkPolicy {
+    NetworkPolicy {
+        schemes: [NetworkScheme::Https].into_iter().collect(),
+        allowed_hosts: vec![HostRule::new(host, false).unwrap()],
+        allowed_ports: [443].into_iter().collect(),
+        max_redirects: 5,
+        max_response_bytes: 1024 * 1024,
+        default_allow_public: false,
+        allow_private_addresses: false,
+    }
+}
+
+#[test]
+fn default_policy_is_deny_all() {
+    let policy = NetworkPolicy::default();
+    assert!(!policy.default_allow_public);
+    assert!(!policy.allow_private_addresses);
+    assert!(policy.schemes.is_empty());
+    assert!(policy.allowed_hosts.is_empty());
+    assert!(policy.allowed_ports.is_empty());
+    assert!(!policy.allows_endpoint(NetworkScheme::Https, "example.com", 443));
+    assert!(!policy.allows_endpoint(NetworkScheme::Http, "example.com", 80));
+    assert!(!policy.allows_host("example.com"));
+}
+
+#[test]
+fn empty_host_rules_never_silently_allow() {
+    let trusted = TrustedNetworkConfig {
+        schemes: [NetworkScheme::Https].into_iter().collect(),
+        allowed_ports: [443].into_iter().collect(),
+        default_allow_public: false,
+        ..TrustedNetworkConfig::default()
+    };
+    let policy = trusted.into_policy().unwrap();
+    assert!(!policy.allows_endpoint(NetworkScheme::Https, "example.com", 443));
+
+    // Explicit trusted public-default is not an empty, silent allow: it must
+    // be set by trusted configuration, never by a workflow.
+    let explicit = TrustedNetworkConfig {
+        schemes: [NetworkScheme::Https].into_iter().collect(),
+        allowed_ports: [443].into_iter().collect(),
+        default_allow_public: true,
+        ..TrustedNetworkConfig::default()
+    }
+    .into_policy()
+    .unwrap();
+    assert!(explicit.allows_endpoint(NetworkScheme::Https, "example.com", 443));
+    assert!(!explicit.allow_private_addresses);
+}
+
+#[test]
+fn workflow_json_cannot_enable_trusted_flags() {
+    let err = serde_json::from_str::<WorkflowNetworkConstraints>(
+        r#"{"default_allow_public":true}"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("unknown field"));
+
+    let err = serde_json::from_str::<WorkflowNetworkConstraints>(
+        r#"{"allow_private_addresses":true}"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("unknown field"));
+
+    let err = serde_json::from_str::<WorkflowNetworkConstraints>(
+        r#"{"max_response_bytes":999999999}"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("unknown field"));
+}
+
+#[test]
+fn workflow_constraints_only_narrow() {
+    let trusted = NetworkPolicy {
+        schemes: [NetworkScheme::Http, NetworkScheme::Https].into_iter().collect(),
+        allowed_hosts: vec![HostRule::new("example.com", true).unwrap()],
+        allowed_ports: [80, 443].into_iter().collect(),
+        max_redirects: 3,
+        max_response_bytes: 10_000,
+        default_allow_public: false,
+        allow_private_addresses: false,
+    };
+
+    let narrowed = WorkflowNetworkConstraints {
+        schemes: [NetworkScheme::Https].into_iter().collect(),
+        allowed_hosts: vec![HostRule::new("api.example.com", true).unwrap()],
+        allowed_ports: [443].into_iter().collect(),
+    };
+    let policy = trusted.narrow_with(&narrowed).unwrap();
+    assert_eq!(policy.schemes, [NetworkScheme::Https].into_iter().collect());
+    assert_eq!(policy.allowed_ports, [443].into_iter().collect());
+    assert_eq!(policy.allowed_hosts.len(), 1);
+    assert!(policy.allows_host("api.example.com"));
+    assert!(policy.allows_host("v2.api.example.com"));
+    assert!(!policy.allows_host("example.com"));
+    assert_eq!(policy.max_redirects, 3);
+    assert_eq!(policy.max_response_bytes, 10_000);
+
+    let https_only = NetworkPolicy {
+        schemes: [NetworkScheme::Https].into_iter().collect(),
+        ..trusted.clone()
+    };
+    let widen_scheme = WorkflowNetworkConstraints {
+        schemes: [NetworkScheme::Http].into_iter().collect(),
+        ..WorkflowNetworkConstraints::default()
+    };
+    assert!(https_only.narrow_with(&widen_scheme).is_err());
+
+    let widen_host = WorkflowNetworkConstraints {
+        allowed_hosts: vec![HostRule::new("sibling.com", false).unwrap()],
+        ..WorkflowNetworkConstraints::default()
+    };
+    assert!(trusted.narrow_with(&widen_host).is_err());
+
+    let widen_port = WorkflowNetworkConstraints {
+        allowed_ports: [8080].into_iter().collect(),
+        ..WorkflowNetworkConstraints::default()
+    };
+    assert!(trusted.narrow_with(&widen_port).is_err());
+}
+
+#[test]
+fn host_matching_respects_dot_boundaries() {
+    let exact = HostRule::new("example.com", false).unwrap();
+    assert!(exact.matches("example.com"));
+    assert!(exact.matches("EXAMPLE.COM"));
+    assert!(!exact.matches("www.example.com"));
+    assert!(!exact.matches("badexample.com"));
+
+    let sub = HostRule::new("example.com", true).unwrap();
+    assert!(sub.matches("example.com"));
+    assert!(sub.matches("www.example.com"));
+    assert!(sub.matches("a.b.example.com"));
+    assert!(!sub.matches("badexample.com"));
+    assert!(!sub.matches("example.com.evil.test"));
+
+    let wildcard = HostRule::new("*.example.com", true).unwrap();
+    assert!(!wildcard.matches("example.com"));
+    assert!(wildcard.matches("www.example.com"));
+    assert!(wildcard.matches("a.b.example.com"));
+    assert!(!wildcard.matches("badexample.com"));
+
+    assert!(HostRule::new("*", true).is_err());
+    assert!(HostRule::new("*.example.com", false).is_err());
+    assert!(HostRule::new("Example.com", false).is_err());
+    assert!(HostRule::new("example.com:443", false).is_err());
+    assert!(HostRule::new("https://example.com", false).is_err());
+}
+
+#[test]
+fn explicit_scheme_and_port_checks() {
+    let policy = https_policy("example.com");
+    assert!(policy.allows_endpoint(NetworkScheme::Https, "example.com", 443));
+    assert!(!policy.allows_endpoint(NetworkScheme::Http, "example.com", 80));
+    assert!(!policy.allows_endpoint(NetworkScheme::Https, "example.com", 8443));
+    assert_eq!(NetworkScheme::Http.default_port(), 80);
+    assert_eq!(NetworkScheme::Https.default_port(), 443);
+
+    let mut invalid = NetworkPolicy::default();
+    invalid.allowed_ports = [0].into_iter().collect();
+    assert!(invalid.validate().is_err());
+}
+
+#[test]
+fn exec_context_honors_deadline_and_cancellation() {
+    let policy = NetworkPolicy::default();
+    let past = Instant::now() - Duration::from_millis(1);
+    let ctx = ExecContext::new(
+        past,
+        policy.clone(),
+        artifact_policy(),
+        RuntimeLimits::default(),
+        CancelSignal::never(),
+    );
+    assert_eq!(ctx.remaining(), Duration::ZERO);
+    assert_eq!(ctx.check().unwrap_err(), RuntimeError::DeadlineExceeded);
+
+    let future = Instant::now() + Duration::from_secs(30);
+    let cancelled = ExecContext::new(
+        future,
+        policy,
+        artifact_policy(),
+        RuntimeLimits::default(),
+        CancelSignal::new(|| true),
+    );
+    assert!(cancelled.is_cancelled());
+    assert_eq!(cancelled.check().unwrap_err(), RuntimeError::Cancelled);
+
+    let live = ExecContext::new(
+        future,
+        NetworkPolicy::default(),
+        artifact_policy(),
+        RuntimeLimits::default(),
+        CancelSignal::never(),
+    );
+    assert!(live.check().is_ok());
+    assert!(live.remaining() > Duration::ZERO);
+}
+
+#[test]
+fn session_snapshot_is_opaque_and_bounded() {
+    let exact = vec![7u8; MAX_SESSION_SNAPSHOT_BYTES];
+    let snapshot = SessionSnapshot::from_bytes(exact.clone()).unwrap();
+    assert_eq!(snapshot.len(), MAX_SESSION_SNAPSHOT_BYTES);
+    assert_eq!(snapshot.as_bytes(), exact.as_slice());
+    assert!(!format!("{snapshot:?}").contains('7'));
+
+    let too_large = vec![0u8; MAX_SESSION_SNAPSHOT_BYTES + 1];
+    assert_eq!(
+        SessionSnapshot::from_bytes(too_large).unwrap_err(),
+        RuntimeError::TooLarge
+    );
+}
+
+#[test]
+fn secrets_never_appear_in_debug_or_display() {
+    let secret = SecretString::new("super-secret-token");
+    assert_eq!(format!("{secret:?}"), "[REDACTED]");
+    assert_eq!(format!("{secret}"), "[REDACTED]");
+    assert_eq!(secret.expose_secret(), "super-secret-token");
+
+    let bytes = SecretBytes::new(b"secret-body".to_vec());
+    assert!(!format!("{bytes:?}").contains("secret-body"));
+    assert!(!format!("{bytes}").contains("secret-body"));
+
+    let request = HttpRequest {
+        method: HttpMethod::Post,
+        url: "https://example.com/?token=secret-url".to_owned(),
+        headers: vec![prsocial_contracts::Header::new("authorization", secret)],
+        body: Some(bytes),
+    };
+    let debug = format!("{request:?}");
+    assert!(!debug.contains("super-secret-token"));
+    assert!(!debug.contains("secret-url"));
+    assert!(!debug.contains("secret-body"));
+}
+
+#[test]
+fn artifact_names_and_sizes_are_confined() {
+    assert!(is_safe_artifact_file_name("screenshot.png"));
+    assert!(is_safe_artifact_file_name("shot-1.webp"));
+    for bad in ["", ".", "..", "../x.png", "a/b.png", "/tmp/x.png", "a\\b.png", "x\0.png"] {
+        assert!(!is_safe_artifact_file_name(bad), "accepted {bad:?}");
+    }
+
+    let policy = artifact_policy();
+    let good = ArtifactRef {
+        kind: ArtifactKind::Screenshot,
+        file_name: "shot.png".to_owned(),
+        bytes: 10,
+    };
+    assert!(good.validate(&policy).is_ok());
+
+    let traversal = ArtifactRef {
+        file_name: "../shot.png".to_owned(),
+        ..good.clone()
+    };
+    assert!(traversal.validate(&policy).is_err());
+
+    let oversized = ArtifactRef {
+        bytes: MAX_ARTIFACT_BYTES + 1,
+        ..good
+    };
+    assert_eq!(oversized.validate(&policy).unwrap_err(), RuntimeError::TooLarge);
+}
+
+#[test]
+fn runtime_trait_is_object_safe() {
+    fn accepts(_runtime: &dyn Runtime) {}
+    let _ = accepts;
+}
+
+#[test]
+fn trusted_config_round_trips_and_validates() {
+    let config = TrustedNetworkConfig {
+        schemes: [NetworkScheme::Https].into_iter().collect(),
+        allowed_hosts: vec![HostRule::new("example.com", true).unwrap()],
+        allowed_ports: [443].into_iter().collect(),
+        max_redirects: 2,
+        max_response_bytes: 4096,
+        default_allow_public: false,
+        allow_private_addresses: false,
+    };
+    let json = serde_json::to_string(&config).unwrap();
+    let parsed: TrustedNetworkConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed, config);
+    let policy = parsed.into_policy().unwrap();
+    assert_eq!(policy.max_redirects, 2);
+    assert_eq!(policy.max_response_bytes, 4096);
+
+    let empty = TrustedNetworkConfig::default();
+    assert_eq!(empty.into_policy().unwrap(), NetworkPolicy::default());
+
+    let bad = TrustedNetworkConfig {
+        allowed_ports: BTreeSet::from([0]),
+        ..TrustedNetworkConfig::default()
+    };
+    assert!(bad.into_policy().is_err());
+}
+
+#[test]
+fn artifact_policy_requires_absolute_dir() {
+    assert!(ArtifactPolicy::new(PathBuf::from("relative/path")).is_err());
+    assert!(ArtifactPolicy::new(PathBuf::from("/tmp/absolute")).is_ok());
+}
