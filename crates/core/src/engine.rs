@@ -1,0 +1,642 @@
+use std::fs::{File, OpenOptions};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use prsocial_contracts::{
+    ArtifactRef, BrowserNavigateRequest, CancelSignal, ExecContext, ExtractRequest, ExtractRule,
+    Header, HttpRequest, Runtime, RuntimeError, RuntimeLimits, SessionSnapshot,
+};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+use crate::db::{Core, now_ms};
+use crate::error::{CoreError, CoreResult};
+use crate::model::{
+    EnqueueOutcome, ExecutionRecord, ExecutionStatus, RunSummary, Task, TaskStatus,
+};
+use crate::template::{SecretProvider, TemplateContext, render_template};
+use crate::workflow::{BrowserStep, StepAction, StepDefinition, WorkflowDefinition};
+
+struct WorkerLock {
+    file: File,
+}
+
+impl WorkerLock {
+    fn acquire(path: &Path) -> CoreResult<Self> {
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Self { file }),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Err(CoreError::LockBusy),
+            Err(err) => Err(CoreError::Io(err)),
+        }
+    }
+}
+
+impl Drop for WorkerLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
+pub struct Worker<'a> {
+    core: &'a mut Core,
+    runtime: &'a dyn Runtime,
+    secrets: &'a dyn SecretProvider,
+    _lock: WorkerLock,
+    recovered: usize,
+}
+
+impl<'a> Worker<'a> {
+    /// Acquires the single local worker lock and performs fail-closed recovery:
+    /// any `running` task found under the lock is from a terminated worker and
+    /// becomes terminal `Interrupted` (never auto-retried).
+    pub fn new(
+        core: &'a mut Core,
+        runtime: &'a dyn Runtime,
+        secrets: &'a dyn SecretProvider,
+    ) -> CoreResult<Self> {
+        let lock_path = core.state_dir().join("worker.lock");
+        let lock = WorkerLock::acquire(&lock_path)?;
+        let recovered = core.recover_interrupted(now_ms())?;
+        Ok(Self {
+            core,
+            runtime,
+            secrets,
+            _lock: lock,
+            recovered,
+        })
+    }
+
+    pub fn recovered(&self) -> usize {
+        self.recovered
+    }
+
+    pub fn run_due(&mut self, limit: Option<usize>) -> CoreResult<RunSummary> {
+        let mut summary = RunSummary {
+            recovered: self.recovered,
+            ..RunSummary::default()
+        };
+        let mut processed = 0usize;
+        loop {
+            if let Some(limit) = limit
+                && processed >= limit
+            {
+                break;
+            }
+            let now = now_ms();
+            let Some((task, execution)) = self.core.claim_next_due(now)? else {
+                break;
+            };
+            summary.claimed += 1;
+            processed += 1;
+            match self.execute_claimed(&task, &execution)? {
+                AttemptOutcome::Succeeded => summary.succeeded += 1,
+                AttemptOutcome::Failed => summary.failed += 1,
+                AttemptOutcome::Cancelled => summary.cancelled += 1,
+                AttemptOutcome::Requeued => summary.requeued += 1,
+            }
+        }
+        Ok(summary)
+    }
+
+    fn execute_claimed(
+        &mut self,
+        task: &Task,
+        execution: &ExecutionRecord,
+    ) -> CoreResult<AttemptOutcome> {
+        let version = match self.core.get_workflow_version_by_id(&task.workflow_version_id) {
+            Ok(version) => version,
+            Err(err) => {
+                return self.finalize_failure(task, execution, err, false);
+            }
+        };
+        let input: Value = match serde_json::from_str(&task.input_json) {
+            Ok(input) => input,
+            Err(err) => {
+                return self.finalize_failure(
+                    task,
+                    execution,
+                    CoreError::InvalidInput(format!("task input is not valid JSON: {err}")),
+                    false,
+                );
+            }
+        };
+        let network = match self
+            .core
+            .trusted_network()
+            .narrow_with(&version.definition.network)
+        {
+            Ok(policy) => policy,
+            Err(err) => {
+                return self.finalize_failure(
+                    task,
+                    execution,
+                    CoreError::Runtime(err),
+                    false,
+                );
+            }
+        };
+        let artifacts = match self.core.prepare_execution_artifacts(&execution.id) {
+            Ok(artifacts) => artifacts,
+            Err(err) => {
+                return self.finalize_failure(task, execution, err, false);
+            }
+        };
+        let cancel = match make_cancel_signal(&self.core.db_path, &task.id) {
+            Ok(cancel) => cancel,
+            Err(err) => {
+                return self.finalize_failure(task, execution, err, false);
+            }
+        };
+        let duration = Duration::from_millis(task.timeout_ms);
+        let Some(deadline) = Instant::now().checked_add(duration) else {
+            return self.finalize_failure(
+                task,
+                execution,
+                CoreError::InvalidInput("task timeout overflows Instant".to_owned()),
+                false,
+            );
+        };
+        let ctx = ExecContext::new(
+            deadline,
+            network,
+            artifacts,
+            RuntimeLimits::default(),
+            cancel,
+        );
+
+        let context = TemplateContext::new(input);
+        let (result, side_effect_started) =
+            self.run_steps(task, execution, &version.definition, &ctx, context);
+        let result = result.and_then(|()| ctx.check().map_err(CoreError::Runtime));
+        match result {
+            Ok(()) => {
+                let finished = self.core.finish_execution(
+                    &task.id,
+                    &execution.id,
+                    ExecutionStatus::Succeeded,
+                    TaskStatus::Succeeded,
+                    None,
+                    now_ms(),
+                )?;
+                if !finished {
+                    return Err(CoreError::Conflict(
+                        "execution fence lost while finalizing success".to_owned(),
+                    ));
+                }
+                Ok(AttemptOutcome::Succeeded)
+            }
+            Err(err) => self.handle_failure(task, execution, &ctx, err, side_effect_started),
+        }
+    }
+
+    fn run_steps(
+        &mut self,
+        task: &Task,
+        execution: &ExecutionRecord,
+        definition: &WorkflowDefinition,
+        ctx: &ExecContext,
+        mut context: TemplateContext,
+    ) -> (CoreResult<()>, bool) {
+        let mut side_effect_started = false;
+        for step in &definition.steps {
+            if let Err(err) = ctx.check() {
+                return (Err(CoreError::Runtime(err)), side_effect_started);
+            }
+            match self.execute_step(
+                task,
+                execution,
+                step,
+                ctx,
+                &mut context,
+                &mut side_effect_started,
+            ) {
+                Ok(output) => {
+                    context.insert_step_output(&step.id, output);
+                }
+                Err(err) => return (Err(err), side_effect_started),
+            }
+        }
+        (Ok(()), side_effect_started)
+    }
+
+    fn execute_step(
+        &mut self,
+        task: &Task,
+        execution: &ExecutionRecord,
+        step: &StepDefinition,
+        ctx: &ExecContext,
+        context: &mut TemplateContext,
+        side_effect_started: &mut bool,
+    ) -> CoreResult<Value> {
+        let mut rendered_vars = Vec::with_capacity(step.variables.len());
+        for (name, template) in &step.variables {
+            let rendered = render_template(template, context, self.secrets)?;
+            rendered_vars.push((name.clone(), rendered));
+        }
+        for (name, rendered) in rendered_vars {
+            context.vars.insert(name, rendered);
+        }
+
+        match &step.action {
+            StepAction::Http(http_step) => {
+                let url = render_template(&http_step.url, context, self.secrets)?.expose().to_owned();
+                let mut headers = Vec::with_capacity(http_step.headers.len());
+                for (name, template) in &http_step.headers {
+                    let value = render_template(template, context, self.secrets)?;
+                    headers.push(Header::new(name.clone(), value.into_secret_string()));
+                }
+                let body = match &http_step.body {
+                    Some(template) => Some(
+                        render_template(template, context, self.secrets)?.into_secret_bytes(),
+                    ),
+                    None => None,
+                };
+                let method = http_step.method.into();
+                if step.action.is_side_effecting() {
+                    self.mark_side_effect(task, execution, side_effect_started)?;
+                }
+                let response = self.runtime.http(
+                    ctx,
+                    HttpRequest {
+                        method,
+                        url,
+                        headers,
+                        body,
+                    },
+                )?;
+                if response.body.len() as u64 > ctx.network.max_response_bytes {
+                    return Err(CoreError::Runtime(RuntimeError::TooLarge));
+                }
+                let text = String::from_utf8_lossy(&response.body);
+                Ok(json!({
+                    "status": response.status,
+                    "final_url": response.final_url,
+                    "body": text,
+                    "body_bytes": response.body.len(),
+                }))
+            }
+            StepAction::Browser(browser_step) => {
+                let output = self.execute_browser_step(
+                    task,
+                    execution,
+                    browser_step,
+                    step,
+                    ctx,
+                    context,
+                    side_effect_started,
+                )?;
+                Ok(output)
+            }
+            StepAction::Extract(extract_step) => {
+                let source = context
+                    .steps
+                    .get(&extract_step.source_step)
+                    .ok_or_else(|| {
+                        CoreError::InvalidInput(format!(
+                            "extract step '{}' references unknown step '{}'",
+                            step.id, extract_step.source_step
+                        ))
+                    })?;
+                let html = source
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        CoreError::InvalidInput(format!(
+                            "extract step '{}' source '{}' has no HTML body",
+                            step.id, extract_step.source_step
+                        ))
+                    })?
+                    .to_owned();
+                let mut rules = Vec::with_capacity(extract_step.rules.len());
+                for rule in &extract_step.rules {
+                    let selector = render_template(&rule.selector, context, self.secrets)?
+                        .expose()
+                        .to_owned();
+                    rules.push(ExtractRule {
+                        name: rule.name.clone(),
+                        selector,
+                    });
+                }
+                let response = self.runtime.extract(ctx, ExtractRequest { html, rules })?;
+                let mut total = 0usize;
+                for values in response.values.values() {
+                    total = total.saturating_add(values.len());
+                    if total > ctx.limits.max_extract_results {
+                        return Err(CoreError::Runtime(RuntimeError::TooLarge));
+                    }
+                    for value in values {
+                        if value.len() > ctx.limits.max_extract_value_bytes {
+                            return Err(CoreError::Runtime(RuntimeError::TooLarge));
+                        }
+                    }
+                }
+                let mut first = serde_json::Map::new();
+                for (name, values) in &response.values {
+                    first.insert(
+                        name.clone(),
+                        Value::String(values.first().cloned().unwrap_or_default()),
+                    );
+                }
+                Ok(json!({
+                    "values": response.values,
+                    "first": first,
+                }))
+            }
+            StepAction::Assert(assert_step) => {
+                let actual = render_template(&assert_step.actual, context, self.secrets)?;
+                if let Some(expected_template) = &assert_step.equals {
+                    let expected = render_template(expected_template, context, self.secrets)?;
+                    if actual.expose() != expected.expose() {
+                        return Err(CoreError::Assertion(format!(
+                            "step '{}' equals comparison failed",
+                            step.id
+                        )));
+                    }
+                } else if let Some(needle_template) = &assert_step.contains {
+                    let needle = render_template(needle_template, context, self.secrets)?;
+                    if !actual.expose().contains(needle.expose()) {
+                        return Err(CoreError::Assertion(format!(
+                            "step '{}' contains comparison failed",
+                            step.id
+                        )));
+                    }
+                } else if assert_step.not_empty {
+                    if actual.expose().is_empty() {
+                        return Err(CoreError::Assertion(format!(
+                            "step '{}' not_empty check failed",
+                            step.id
+                        )));
+                    }
+                } else {
+                    return Err(CoreError::InvalidInput(format!(
+                        "assert step '{}' has no comparison",
+                        step.id
+                    )));
+                }
+                Ok(json!({"passed": true}))
+            }
+            StepAction::Sleep(sleep_step) => {
+                let target = Instant::now() + Duration::from_millis(sleep_step.millis);
+                loop {
+                    ctx.check()?;
+                    let now = Instant::now();
+                    if now >= target {
+                        break;
+                    }
+                    let until_target = target.saturating_duration_since(now);
+                    let until_deadline = ctx.remaining();
+                    if until_deadline.is_zero() {
+                        return Err(CoreError::Runtime(RuntimeError::DeadlineExceeded));
+                    }
+                    let chunk = until_target
+                        .min(until_deadline)
+                        .min(Duration::from_millis(10));
+                    std::thread::sleep(chunk);
+                }
+                ctx.check()?;
+                Ok(json!({"slept_ms": sleep_step.millis}))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_browser_step(
+        &mut self,
+        task: &Task,
+        execution: &ExecutionRecord,
+        browser_step: &BrowserStep,
+        step: &StepDefinition,
+        ctx: &ExecContext,
+        context: &TemplateContext,
+        side_effect_started: &mut bool,
+    ) -> CoreResult<Value> {
+        let url = render_template(&browser_step.url, context, self.secrets)?
+            .expose()
+            .to_owned();
+        let snapshot = if task.persist_session {
+            let account = task.account_name.as_deref().ok_or_else(|| {
+                CoreError::InvalidInput("persist_session requires an account".to_owned())
+            })?;
+            self.core.load_account_snapshot(account)?
+        } else {
+            None
+        };
+        self.mark_side_effect(task, execution, side_effect_started)?;
+        let session = self.runtime.browser_open(ctx, snapshot)?;
+        let result: CoreResult<Value> = (|| {
+            let navigation = self.runtime.browser_navigate(
+                ctx,
+                &session,
+                BrowserNavigateRequest { url },
+            )?;
+            let screenshot = if browser_step.screenshot {
+                let artifact: ArtifactRef = self.runtime.browser_screenshot(ctx, &session)?;
+                let meta = self.core.record_artifact(
+                    &task.id,
+                    &execution.id,
+                    &artifact,
+                    &ctx.artifacts,
+                    now_ms(),
+                )?;
+                json!({
+                    "id": meta.id,
+                    "kind": meta.kind.as_str(),
+                    "file_name": meta.file_name,
+                    "bytes": meta.bytes,
+                })
+            } else {
+                Value::Null
+            };
+            if task.persist_session {
+                let account = task.account_name.as_deref().ok_or_else(|| {
+                    CoreError::InvalidInput("persist_session requires an account".to_owned())
+                })?;
+                let snapshot: SessionSnapshot = self.runtime.browser_snapshot(ctx, &session)?;
+                let saved = self.core.save_account_snapshot_fenced(
+                    account,
+                    &task.id,
+                    &execution.id,
+                    &snapshot,
+                    now_ms(),
+                )?;
+                if !saved {
+                    return Err(CoreError::Conflict(
+                        "execution fence lost while saving session snapshot".to_owned(),
+                    ));
+                }
+            }
+            Ok(json!({
+                "step": step.id,
+                "final_url": navigation.final_url,
+                "status": navigation.status,
+                "title": navigation.title,
+                "screenshot": screenshot,
+            }))
+        })();
+        let close_result = self.runtime.browser_close(ctx, &session);
+        match (result, close_result) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Ok(_), Err(err)) => Err(CoreError::Runtime(err)),
+            (Err(err), _) => Err(err),
+        }
+    }
+
+    fn mark_side_effect(
+        &mut self,
+        task: &Task,
+        execution: &ExecutionRecord,
+        side_effect_started: &mut bool,
+    ) -> CoreResult<()> {
+        if !*side_effect_started {
+            let marked =
+                self.core
+                    .mark_side_effect_started(&task.id, &execution.id, now_ms())?;
+            if !marked {
+                return Err(CoreError::Conflict(
+                    "execution fence lost before side-effecting step".to_owned(),
+                ));
+            }
+            *side_effect_started = true;
+        }
+        Ok(())
+    }
+
+    fn handle_failure(
+        &mut self,
+        task: &Task,
+        execution: &ExecutionRecord,
+        ctx: &ExecContext,
+        err: CoreError,
+        side_effect_started: bool,
+    ) -> CoreResult<AttemptOutcome> {
+        if ctx.is_cancelled() || matches!(err, CoreError::Runtime(RuntimeError::Cancelled)) {
+            let finished = self.core.finish_execution(
+                &task.id,
+                &execution.id,
+                ExecutionStatus::Cancelled,
+                TaskStatus::Cancelled,
+                Some("cancelled"),
+                now_ms(),
+            )?;
+            if !finished {
+                return Err(CoreError::Conflict(
+                    "execution fence lost while finalizing cancellation".to_owned(),
+                ));
+            }
+            return Ok(AttemptOutcome::Cancelled);
+        }
+        if matches!(err, CoreError::Runtime(RuntimeError::DeadlineExceeded))
+            || ctx.remaining().is_zero()
+        {
+            return self.finalize_failure(
+                task,
+                execution,
+                CoreError::Runtime(RuntimeError::DeadlineExceeded),
+                false,
+            );
+        }
+        let retryable = is_retryable_error(&err) && !side_effect_started;
+        self.finalize_failure(task, execution, err, retryable)
+    }
+
+    fn finalize_failure(
+        &mut self,
+        task: &Task,
+        execution: &ExecutionRecord,
+        err: CoreError,
+        retryable: bool,
+    ) -> CoreResult<AttemptOutcome> {
+        let message = err.to_string();
+        if retryable && task.auto_attempts_used < task.max_attempts {
+            let finished = self.core.finish_execution(
+                &task.id,
+                &execution.id,
+                ExecutionStatus::Failed,
+                TaskStatus::Queued,
+                Some(&message),
+                now_ms(),
+            )?;
+            if !finished {
+                return Err(CoreError::Conflict(
+                    "execution fence lost while requeueing retry".to_owned(),
+                ));
+            }
+            Ok(AttemptOutcome::Requeued)
+        } else {
+            let finished = self.core.finish_execution(
+                &task.id,
+                &execution.id,
+                ExecutionStatus::Failed,
+                TaskStatus::Failed,
+                Some(&message),
+                now_ms(),
+            )?;
+            if !finished {
+                return Err(CoreError::Conflict(
+                    "execution fence lost while finalizing failure".to_owned(),
+                ));
+            }
+            Ok(AttemptOutcome::Failed)
+        }
+    }
+}
+
+enum AttemptOutcome {
+    Succeeded,
+    Failed,
+    Cancelled,
+    Requeued,
+}
+
+fn is_retryable_error(err: &CoreError) -> bool {
+    matches!(
+        err,
+        CoreError::Runtime(
+            RuntimeError::Transport { .. }
+                | RuntimeError::Protocol { .. }
+                | RuntimeError::Internal { .. }
+        )
+    )
+}
+
+fn make_cancel_signal(db_path: &Path, task_id: &str) -> CoreResult<CancelSignal> {
+    let conn = Connection::open(db_path)?;
+    conn.busy_timeout(Duration::from_millis(1_000))?;
+    let conn = Arc::new(Mutex::new(conn));
+    let task_id = task_id.to_owned();
+    Ok(CancelSignal::new(move || {
+        let Ok(conn) = conn.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT cancel_requested FROM tasks WHERE id=?1",
+            [&task_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|value| value != 0)
+        .unwrap_or(false)
+    }))
+}
+
+/// Convenience helper for embedding/tests that enqueues then runs due tasks.
+pub struct QueueManager;
+
+impl QueueManager {
+    pub fn enqueue(core: &mut Core, request: crate::model::EnqueueTask) -> CoreResult<EnqueueOutcome> {
+        core.enqueue_task(request)
+    }
+}
