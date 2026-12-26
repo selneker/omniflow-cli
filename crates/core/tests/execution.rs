@@ -100,8 +100,9 @@ fn secrets_expand_in_core_and_never_persist_or_log() {
                 "type": "http",
                 "method": "get",
                 "url": "https://example.com/private",
+                "variables": {"auth": "Bearer {{secret:API_TOKEN}}"},
                 "headers": {
-                    "Authorization": "Bearer {{secret:API_TOKEN}}",
+                    "Authorization": "{{vars.auth}}",
                     "X-Trace": "{{input.trace}}"
                 }
             }]

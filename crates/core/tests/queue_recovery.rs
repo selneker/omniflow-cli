@@ -309,6 +309,42 @@ fn stale_execution_id_cannot_mark_side_effect_save_snapshot_record_artifact_or_f
 }
 
 #[test]
+fn cancel_request_committed_before_finalize_wins_over_success_or_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = Core::open(dir.path(), CoreConfig::default()).unwrap();
+    add_workflow(
+        &mut core,
+        json!({
+            "name": "wf",
+            "steps": [{"id": "a", "type": "sleep", "millis": 0}]
+        }),
+    );
+    enqueue_default(&mut core, "wf");
+    let (task, execution) = core.claim_next_due(now_ms()).unwrap().unwrap();
+    let requested = core.request_cancel(&task.id).unwrap();
+    assert_eq!(requested.status, TaskStatus::Running);
+    assert!(requested.cancel_requested);
+    assert!(
+        core.finish_execution(
+            &task.id,
+            &execution.id,
+            ExecutionStatus::Succeeded,
+            TaskStatus::Succeeded,
+            None,
+            now_ms(),
+        )
+        .unwrap()
+    );
+    let task = core.get_task(&task.id).unwrap();
+    assert_eq!(task.status, TaskStatus::Cancelled);
+    assert!(task.cancel_requested);
+    assert_eq!(task.last_error.as_deref(), Some("cancelled"));
+    let execution = core.get_execution(&execution.id).unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Cancelled);
+    assert_eq!(execution.error.as_deref(), Some("cancelled"));
+}
+
+#[test]
 fn manual_retry_is_rejected_for_queued_running_and_succeeded_tasks() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = Core::open(dir.path(), CoreConfig::default()).unwrap();

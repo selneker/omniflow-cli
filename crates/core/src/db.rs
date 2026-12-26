@@ -163,33 +163,61 @@ impl Core {
         let state_dir = state_dir.as_ref().canonicalize()?;
         set_mode(&state_dir, 0o700)?;
 
-        let artifacts_root = state_dir.join("artifacts");
-        fs::create_dir_all(&artifacts_root)?;
-        let artifacts_root = artifacts_root.canonicalize()?;
+        let artifacts_path = state_dir.join("artifacts");
+        if let Ok(meta) = fs::symlink_metadata(&artifacts_path)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Err(CoreError::InvalidInput(
+                "artifacts path must be a real directory inside the state directory".to_owned(),
+            ));
+        }
+        fs::create_dir_all(&artifacts_path)?;
+        let artifacts_root = artifacts_path.canonicalize()?;
+        if artifacts_root != artifacts_path {
+            return Err(CoreError::InvalidInput(
+                "artifacts path must not escape the state directory".to_owned(),
+            ));
+        }
         set_mode(&artifacts_root, 0o700)?;
 
         let db_path = state_dir.join("prsocial.db");
-        let existed = db_path.exists();
+        for path in [
+            db_path.clone(),
+            state_dir.join("prsocial.db-wal"),
+            state_dir.join("prsocial.db-shm"),
+            state_dir.join("prsocial.db-journal"),
+        ] {
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && (meta.file_type().is_symlink() || !meta.is_file())
+            {
+                return Err(CoreError::InvalidInput(
+                    "database paths must be regular files inside the state directory".to_owned(),
+                ));
+            }
+        }
         let mut conn = Connection::open(&db_path)?;
+        if db_path.canonicalize()? != db_path {
+            return Err(CoreError::InvalidInput(
+                "database path must not escape the state directory".to_owned(),
+            ));
+        }
         conn.busy_timeout(Duration::from_millis(5_000))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+
+        migrate(&mut conn)?;
+
         set_mode(&db_path, 0o600)?;
-        for suffix in ["-wal", "-shm"] {
-            let sidecar = db_path.with_file_name(format!(
-                "{}{suffix}",
-                db_path.file_name().and_then(|name| name.to_str()).unwrap_or("prsocial.db")
-            ));
+        for sidecar in [
+            state_dir.join("prsocial.db-wal"),
+            state_dir.join("prsocial.db-shm"),
+            state_dir.join("prsocial.db-journal"),
+        ] {
             if sidecar.exists() {
                 set_mode(&sidecar, 0o600)?;
             }
         }
-        if !existed {
-            set_mode(&db_path, 0o600)?;
-        }
-
-        migrate(&mut conn)?;
 
         let stored = query_setting(&conn, "trusted_network_policy")?;
         let (trusted_network, trusted_config) = match stored {
@@ -285,6 +313,13 @@ impl Core {
     /// the local lock at the moment of the call.
     pub fn worker_lock_available(&self) -> CoreResult<bool> {
         let path = self.state_dir.join("worker.lock");
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && (meta.file_type().is_symlink() || !meta.is_file())
+        {
+            return Err(CoreError::InvalidInput(
+                "worker lock path must be a regular file".to_owned(),
+            ));
+        }
         let mut options = fs::OpenOptions::new();
         options.create(true).read(true).write(true);
         #[cfg(unix)]
@@ -986,10 +1021,34 @@ impl Core {
                     .to_owned(),
             ));
         }
-        let error = error.map(truncate_error);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let fence: Option<(String, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT status, current_execution_id, cancel_requested FROM tasks WHERE id=?1",
+                [task_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((status, current, cancel_requested)) = fence else {
+            return Ok(false);
+        };
+        if status != "running" || current.as_deref() != Some(execution_id) {
+            return Ok(false);
+        }
+        // If cancellation was committed while the attempt was running, it
+        // wins over a simultaneous success/failure/requeue finalization.
+        let (execution_status, task_status, error) =
+            if cancel_requested != 0 && task_status != TaskStatus::Cancelled {
+                (
+                    ExecutionStatus::Cancelled,
+                    TaskStatus::Cancelled,
+                    Some("cancelled".to_owned()),
+                )
+            } else {
+                (execution_status, task_status, error.map(truncate_error))
+            };
         let changed_exec = tx.execute(
             "UPDATE task_executions
              SET status=?1, finished_at_ms=?2, error=?3

@@ -24,6 +24,13 @@ struct WorkerLock {
 
 impl WorkerLock {
     fn acquire(path: &Path) -> CoreResult<Self> {
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(CoreError::Conflict(
+                "worker lock path must not be a symlink".to_owned(),
+            ));
+        }
         let mut options = OpenOptions::new();
         options.create(true).read(true).write(true);
         #[cfg(unix)]
@@ -32,10 +39,15 @@ impl WorkerLock {
             options.mode(0o600);
         }
         let file = options.open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(CoreError::Conflict(
+                "worker lock path must be a regular file".to_owned(),
+            ));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => Ok(Self { file }),
