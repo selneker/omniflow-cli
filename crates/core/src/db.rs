@@ -1000,7 +1000,7 @@ impl Core {
         task_status: TaskStatus,
         error: Option<&str>,
         now: i64,
-    ) -> CoreResult<bool> {
+    ) -> CoreResult<Option<TaskStatus>> {
         if !matches!(
             execution_status,
             ExecutionStatus::Succeeded
@@ -1032,10 +1032,10 @@ impl Core {
             )
             .optional()?;
         let Some((status, current, cancel_requested)) = fence else {
-            return Ok(false);
+            return Ok(None);
         };
         if status != "running" || current.as_deref() != Some(execution_id) {
-            return Ok(false);
+            return Ok(None);
         }
         // If cancellation was committed while the attempt was running, it
         // wins over a simultaneous success/failure/requeue finalization.
@@ -1062,7 +1062,7 @@ impl Core {
             ],
         )?;
         if changed_exec != 1 {
-            return Ok(false);
+            return Ok(None);
         }
         let changed_task = match task_status {
             TaskStatus::Queued => tx.execute(
@@ -1097,10 +1097,10 @@ impl Core {
             _ => 0,
         };
         if changed_task != 1 {
-            return Ok(false);
+            return Ok(None);
         }
         tx.commit()?;
-        Ok(true)
+        Ok(Some(task_status))
     }
 
     // ----- accounts and opaque session snapshots -----

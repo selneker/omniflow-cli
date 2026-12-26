@@ -69,6 +69,7 @@ pub struct Worker<'a> {
     secrets: &'a dyn SecretProvider,
     _lock: WorkerLock,
     recovered: usize,
+    pre_finalize_hook: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl<'a> Worker<'a> {
@@ -89,11 +90,19 @@ impl<'a> Worker<'a> {
             secrets,
             _lock: lock,
             recovered,
+            pre_finalize_hook: None,
         })
     }
 
     pub fn recovered(&self) -> usize {
         self.recovered
+    }
+
+    /// Test seam invoked immediately before finalization is committed, after
+    /// every cancellation pre-check has passed.
+    #[doc(hidden)]
+    pub fn set_pre_finalize_hook(&mut self, hook: impl Fn() + Send + Sync + 'static) {
+        self.pre_finalize_hook = Some(Box::new(hook));
     }
 
     pub fn run_due(&mut self, limit: Option<usize>) -> CoreResult<RunSummary> {
@@ -195,22 +204,14 @@ impl<'a> Worker<'a> {
             self.run_steps(task, execution, &version.definition, &ctx, context);
         let result = result.and_then(|()| ctx.check().map_err(CoreError::Runtime));
         match result {
-            Ok(()) => {
-                let finished = self.core.finish_execution(
-                    &task.id,
-                    &execution.id,
-                    ExecutionStatus::Succeeded,
-                    TaskStatus::Succeeded,
-                    None,
-                    now_ms(),
-                )?;
-                if !finished {
-                    return Err(CoreError::Conflict(
-                        "execution fence lost while finalizing success".to_owned(),
-                    ));
-                }
-                Ok(AttemptOutcome::Succeeded)
-            }
+            Ok(()) => self.finish_attempt(
+                task,
+                execution,
+                ExecutionStatus::Succeeded,
+                TaskStatus::Succeeded,
+                None,
+                "execution fence lost while finalizing success",
+            ),
             Err(err) => self.handle_failure(task, execution, &ctx, err, side_effect_started),
         }
     }
@@ -536,20 +537,14 @@ impl<'a> Worker<'a> {
         side_effect_started: bool,
     ) -> CoreResult<AttemptOutcome> {
         if ctx.is_cancelled() || matches!(err, CoreError::Runtime(RuntimeError::Cancelled)) {
-            let finished = self.core.finish_execution(
-                &task.id,
-                &execution.id,
+            return self.finish_attempt(
+                task,
+                execution,
                 ExecutionStatus::Cancelled,
                 TaskStatus::Cancelled,
                 Some("cancelled"),
-                now_ms(),
-            )?;
-            if !finished {
-                return Err(CoreError::Conflict(
-                    "execution fence lost while finalizing cancellation".to_owned(),
-                ));
-            }
-            return Ok(AttemptOutcome::Cancelled);
+                "execution fence lost while finalizing cancellation",
+            );
         }
         if matches!(err, CoreError::Runtime(RuntimeError::DeadlineExceeded))
             || ctx.remaining().is_zero()
@@ -574,35 +569,52 @@ impl<'a> Worker<'a> {
     ) -> CoreResult<AttemptOutcome> {
         let message = err.to_string();
         if retryable && task.auto_attempts_used < task.max_attempts {
-            let finished = self.core.finish_execution(
-                &task.id,
-                &execution.id,
+            self.finish_attempt(
+                task,
+                execution,
                 ExecutionStatus::Failed,
                 TaskStatus::Queued,
                 Some(&message),
-                now_ms(),
-            )?;
-            if !finished {
-                return Err(CoreError::Conflict(
-                    "execution fence lost while requeueing retry".to_owned(),
-                ));
-            }
-            Ok(AttemptOutcome::Requeued)
+                "execution fence lost while requeueing retry",
+            )
         } else {
-            let finished = self.core.finish_execution(
-                &task.id,
-                &execution.id,
+            self.finish_attempt(
+                task,
+                execution,
                 ExecutionStatus::Failed,
                 TaskStatus::Failed,
                 Some(&message),
-                now_ms(),
-            )?;
-            if !finished {
-                return Err(CoreError::Conflict(
-                    "execution fence lost while finalizing failure".to_owned(),
-                ));
-            }
-            Ok(AttemptOutcome::Failed)
+                "execution fence lost while finalizing failure",
+            )
+        }
+    }
+
+    fn finish_attempt(
+        &mut self,
+        task: &Task,
+        execution: &ExecutionRecord,
+        execution_status: ExecutionStatus,
+        task_status: TaskStatus,
+        error: Option<&str>,
+        fence_error: &str,
+    ) -> CoreResult<AttemptOutcome> {
+        if let Some(hook) = &self.pre_finalize_hook {
+            hook();
+        }
+        let actual = self.core.finish_execution(
+            &task.id,
+            &execution.id,
+            execution_status,
+            task_status,
+            error,
+            now_ms(),
+        )?;
+        match actual {
+            Some(TaskStatus::Succeeded) => Ok(AttemptOutcome::Succeeded),
+            Some(TaskStatus::Failed) => Ok(AttemptOutcome::Failed),
+            Some(TaskStatus::Cancelled) => Ok(AttemptOutcome::Cancelled),
+            Some(TaskStatus::Queued) => Ok(AttemptOutcome::Requeued),
+            Some(_) | None => Err(CoreError::Conflict(fence_error.to_owned())),
         }
     }
 }
