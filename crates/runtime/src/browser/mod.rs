@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod enforcement_tests;
 mod navigation;
 pub(crate) mod proxy;
 
@@ -30,7 +32,7 @@ use serde_json::Value as JsonValue;
 use tempfile::TempDir;
 
 use self::navigation::NavigationTracker;
-use self::proxy::PolicyProxy;
+use self::proxy::{PolicyProxy, ProxyObserver};
 
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
 const BROWSER_ACTION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -101,6 +103,43 @@ impl BrowserHandle {
         allow_no_sandbox: bool,
         enforcement_verified: bool,
     ) -> Result<Self, RuntimeError> {
+        Self::open_inner(
+            binary,
+            ctx,
+            snapshot,
+            allow_no_sandbox,
+            enforcement_verified,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_observer(
+        binary: &Path,
+        ctx: &ExecContext,
+        snapshot: Option<&SessionSnapshot>,
+        allow_no_sandbox: bool,
+        enforcement_verified: bool,
+        observer: Arc<ProxyObserver>,
+    ) -> Result<Self, RuntimeError> {
+        Self::open_inner(
+            binary,
+            ctx,
+            snapshot,
+            allow_no_sandbox,
+            enforcement_verified,
+            Some(observer),
+        )
+    }
+
+    fn open_inner(
+        binary: &Path,
+        ctx: &ExecContext,
+        snapshot: Option<&SessionSnapshot>,
+        allow_no_sandbox: bool,
+        enforcement_verified: bool,
+        observer: Option<Arc<ProxyObserver>>,
+    ) -> Result<Self, RuntimeError> {
         ctx.check()?;
         ctx.network.validate()?;
         if !enforcement_verified {
@@ -113,7 +152,11 @@ impl BrowserHandle {
             return Err(RuntimeError::Unsupported);
         }
 
-        let proxy = PolicyProxy::start(ctx.network.clone())?;
+        let proxy = PolicyProxy::start_inner(
+            ctx.network.clone(),
+            crate::browser::proxy::ProxyLimits::default(),
+            observer,
+        )?;
         let profile = tempfile::Builder::new()
             .prefix("prsocial-chrome-")
             .tempdir()

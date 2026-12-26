@@ -36,6 +36,40 @@ impl Default for ProxyLimits {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProxyDecision {
+    pub(crate) method: String,
+    pub(crate) target: String,
+    pub(crate) allowed: bool,
+    pub(crate) reason: &'static str,
+}
+
+pub(crate) struct ProxyObserver {
+    decisions: Mutex<Vec<ProxyDecision>>,
+}
+
+impl ProxyObserver {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            decisions: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn record(&self, method: &str, target: &str, allowed: bool, reason: &'static str) {
+        lock_unpoisoned(&self.decisions).push(ProxyDecision {
+            method: method.to_owned(),
+            target: target.to_owned(),
+            allowed,
+            reason,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decisions(&self) -> Vec<ProxyDecision> {
+        lock_unpoisoned(&self.decisions).clone()
+    }
+}
+
 struct ProxyState {
     limits: ProxyLimits,
     stop: AtomicBool,
@@ -43,6 +77,7 @@ struct ProxyState {
     rejected: AtomicUsize,
     sockets: Arc<SocketRegistry>,
     workers: WorkerRegistry,
+    observer: Option<Arc<ProxyObserver>>,
 }
 
 impl ProxyState {
@@ -201,6 +236,14 @@ impl PolicyProxy {
         policy: NetworkPolicy,
         limits: ProxyLimits,
     ) -> Result<Self, RuntimeError> {
+        Self::start_inner(policy, limits, None)
+    }
+
+    pub(crate) fn start_inner(
+        policy: NetworkPolicy,
+        limits: ProxyLimits,
+        observer: Option<Arc<ProxyObserver>>,
+    ) -> Result<Self, RuntimeError> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .map_err(|_| RuntimeError::internal("browser-proxy", "could not bind local proxy"))?;
         let addr = listener
@@ -216,6 +259,7 @@ impl PolicyProxy {
             rejected: AtomicUsize::new(0),
             sockets: SocketRegistry::new(),
             workers: WorkerRegistry::new(),
+            observer,
         });
         let accept_state = Arc::clone(&state);
         let accept_join = thread::spawn(move || {
@@ -284,6 +328,18 @@ impl Drop for PolicyProxy {
     }
 }
 
+fn record_decision(
+    state: &ProxyState,
+    method: &str,
+    target: &str,
+    allowed: bool,
+    reason: &'static str,
+) {
+    if let Some(observer) = &state.observer {
+        observer.record(method, target, allowed, reason);
+    }
+}
+
 fn handle_client(client: TcpStream, policy: NetworkPolicy, state: &ProxyState) -> io::Result<()> {
     let _client_guard = state.sockets.register(&client)?;
     configure_timeouts(&client, state.limits.handshake_timeout)?;
@@ -336,19 +392,28 @@ fn handle_client(client: TcpStream, policy: NetworkPolicy, state: &ProxyState) -
     let Ok(target_url) = url::Url::parse(&target) else {
         return send_error(&mut reader, 400, "Bad Request");
     };
+    let target_label = target_url.as_str().to_owned();
     let target = match policy::validate_browser_url(target_url.as_str(), &policy) {
         Ok(target) => target,
-        Err(_) => return send_error(&mut reader, 403, "Forbidden"),
+        Err(_) => {
+            record_decision(state, &method, &target_label, false, "policy-denied");
+            return send_error(&mut reader, 403, "Forbidden");
+        }
     };
     let scheme = target_url.scheme();
     if scheme != "http" && scheme != "ws" {
+        record_decision(state, &method, &target_label, false, "scheme-denied");
         return send_error(&mut reader, 403, "Forbidden");
     }
     let addrs =
         match policy::resolve_validated(&target.host, target.port, target.allow_private_network) {
             Ok(addrs) => addrs,
-            Err(_) => return send_error(&mut reader, 403, "Forbidden"),
+            Err(_) => {
+                record_decision(state, &method, &target_label, false, "address-denied");
+                return send_error(&mut reader, 403, "Forbidden");
+            }
         };
+    record_decision(state, &method, &target_label, true, "allowed");
     let upstream = match connect_any(&addrs, state.limits.connect_timeout) {
         Ok(stream) => stream,
         Err(_) => return send_error(&mut reader, 502, "Bad Gateway"),
@@ -407,12 +472,19 @@ fn handle_connect(
     };
     let allow_private = match policy::validate_connect_target(&host, port, &policy) {
         Ok(allow_private) => allow_private,
-        Err(_) => return send_error(&mut reader, 403, "Forbidden"),
+        Err(_) => {
+            record_decision(state, "CONNECT", target, false, "policy-denied");
+            return send_error(&mut reader, 403, "Forbidden");
+        }
     };
     let addrs = match policy::resolve_validated(&host, port, allow_private) {
         Ok(addrs) => addrs,
-        Err(_) => return send_error(&mut reader, 403, "Forbidden"),
+        Err(_) => {
+            record_decision(state, "CONNECT", target, false, "address-denied");
+            return send_error(&mut reader, 403, "Forbidden");
+        }
     };
+    record_decision(state, "CONNECT", target, true, "allowed");
     let upstream = match connect_any(&addrs, state.limits.connect_timeout) {
         Ok(stream) => stream,
         Err(_) => return send_error(&mut reader, 502, "Bad Gateway"),
