@@ -364,6 +364,22 @@ fn run_due_fails_closed_without_linked_runtime_and_does_not_claim_tasks() {
 }
 
 #[test]
+fn run_due_with_unavailable_runtime_does_not_create_state_paths() {
+    let env = Env::new();
+    assert!(!env.state.exists());
+
+    let out = env.run(&["run", "--due"]);
+    assert_fails(&out, "runtime unavailable");
+    assert!(!env.state.exists(), "run --due created the state directory");
+    assert!(!env.state.join("artifacts").exists());
+    assert!(!env.state.join("prsocial.db").exists());
+
+    let out = env.run(&["run"]);
+    assert_fails(&out, "only 'prsocial run --due' is supported");
+    assert!(!env.state.exists(), "invalid run created the state directory");
+}
+
+#[test]
 fn logs_task_show_stats_and_doctor_report_execution_history() {
     let env = Env::new();
     let wf_file = env.write_fixture(
@@ -381,7 +397,7 @@ fn logs_task_show_stats_and_doctor_report_execution_history() {
         let mut core = env.open_core();
         let (claimed, execution) = core.claim_next_due(now_ms()).unwrap().unwrap();
         assert_eq!(claimed.id, task_id);
-        assert!(
+        assert_eq!(
             core.finish_execution(
                 &claimed.id,
                 &execution.id,
@@ -390,7 +406,8 @@ fn logs_task_show_stats_and_doctor_report_execution_history() {
                 Some("synthetic boom"),
                 now_ms(),
             )
-            .unwrap()
+            .unwrap(),
+            Some(TaskStatus::Failed)
         );
     }
 

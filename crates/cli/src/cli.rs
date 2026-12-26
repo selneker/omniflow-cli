@@ -240,6 +240,10 @@ pub fn execute(
     secrets: &dyn SecretProvider,
 ) -> CoreResult<()> {
     let state_dir = resolve_state_dir(&cli)?;
+    if let Command::Run(args) = &cli.command {
+        validate_run_args(args)?;
+        require_runtime(runtime)?;
+    }
     let mut core = Core::open(state_dir, CoreConfig::default())?;
     match cli.command {
         Command::Workflow { command } => handle_workflow(&mut core, command),
@@ -524,22 +528,31 @@ fn handle_enqueue(core: &mut Core, args: EnqueueArgs) -> CoreResult<()> {
     Ok(())
 }
 
+fn validate_run_args(args: &RunArgs) -> CoreResult<()> {
+    if !args.due {
+        return Err(CoreError::InvalidInput(
+            "only 'prsocial run --due' is supported; pass --due to process due tasks".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn require_runtime<'a>(runtime: Option<&'a dyn Runtime>) -> CoreResult<&'a dyn Runtime> {
+    runtime.ok_or_else(|| {
+        CoreError::InvalidInput(
+            "runtime unavailable: prsocial-runtime crate is not linked into this build".to_owned(),
+        )
+    })
+}
+
 fn handle_run(
     core: &mut Core,
     runtime: Option<&dyn Runtime>,
     secrets: &dyn SecretProvider,
     args: RunArgs,
 ) -> CoreResult<()> {
-    if !args.due {
-        return Err(CoreError::InvalidInput(
-            "only 'prsocial run --due' is supported; pass --due to process due tasks".to_owned(),
-        ));
-    }
-    let Some(runtime) = runtime else {
-        return Err(CoreError::InvalidInput(
-            "runtime unavailable: prsocial-runtime crate is not linked into this build".to_owned(),
-        ));
-    };
+    validate_run_args(&args)?;
+    let runtime = require_runtime(runtime)?;
     let summary = {
         let mut worker = Worker::new(core, runtime, secrets)?;
         worker.run_due(args.limit)?
