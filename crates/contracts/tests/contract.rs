@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use prsocial_contracts::{
-    ArtifactPolicy, ArtifactRef, ArtifactKind, CancelSignal, ExecContext, HostRule, HttpMethod,
+    ArtifactKind, ArtifactPolicy, ArtifactRef, CancelSignal, ExecContext, HostRule, HttpMethod,
     HttpRequest, MAX_ARTIFACT_BYTES, MAX_SESSION_SNAPSHOT_BYTES, NetworkPolicy, NetworkScheme,
     Runtime, RuntimeError, RuntimeLimits, SecretBytes, SecretString, SessionSnapshot,
     TrustedNetworkConfig, WorkflowNetworkConstraints, is_safe_artifact_file_name,
@@ -65,29 +65,28 @@ fn empty_host_rules_never_silently_allow() {
 
 #[test]
 fn workflow_json_cannot_enable_trusted_flags() {
-    let err = serde_json::from_str::<WorkflowNetworkConstraints>(
-        r#"{"default_allow_public":true}"#,
-    )
-    .unwrap_err();
+    let err =
+        serde_json::from_str::<WorkflowNetworkConstraints>(r#"{"default_allow_public":true}"#)
+            .unwrap_err();
     assert!(err.to_string().contains("unknown field"));
 
-    let err = serde_json::from_str::<WorkflowNetworkConstraints>(
-        r#"{"allow_private_addresses":true}"#,
-    )
-    .unwrap_err();
+    let err =
+        serde_json::from_str::<WorkflowNetworkConstraints>(r#"{"allow_private_addresses":true}"#)
+            .unwrap_err();
     assert!(err.to_string().contains("unknown field"));
 
-    let err = serde_json::from_str::<WorkflowNetworkConstraints>(
-        r#"{"max_response_bytes":999999999}"#,
-    )
-    .unwrap_err();
+    let err =
+        serde_json::from_str::<WorkflowNetworkConstraints>(r#"{"max_response_bytes":999999999}"#)
+            .unwrap_err();
     assert!(err.to_string().contains("unknown field"));
 }
 
 #[test]
 fn workflow_constraints_only_narrow() {
     let trusted = NetworkPolicy {
-        schemes: [NetworkScheme::Http, NetworkScheme::Https].into_iter().collect(),
+        schemes: [NetworkScheme::Http, NetworkScheme::Https]
+            .into_iter()
+            .collect(),
         allowed_hosts: vec![HostRule::new("example.com", true).unwrap()],
         allowed_ports: [80, 443].into_iter().collect(),
         max_redirects: 3,
@@ -245,8 +244,10 @@ fn explicit_scheme_and_port_checks() {
     assert_eq!(NetworkScheme::Http.default_port(), 80);
     assert_eq!(NetworkScheme::Https.default_port(), 443);
 
-    let mut invalid = NetworkPolicy::default();
-    invalid.allowed_ports = [0].into_iter().collect();
+    let invalid = NetworkPolicy {
+        allowed_ports: [0].into_iter().collect(),
+        ..Default::default()
+    };
     assert!(invalid.validate().is_err());
 }
 
@@ -328,7 +329,16 @@ fn secrets_never_appear_in_debug_or_display() {
 fn artifact_names_and_sizes_are_confined() {
     assert!(is_safe_artifact_file_name("screenshot.png"));
     assert!(is_safe_artifact_file_name("shot-1.webp"));
-    for bad in ["", ".", "..", "../x.png", "a/b.png", "/tmp/x.png", "a\\b.png", "x\0.png"] {
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../x.png",
+        "a/b.png",
+        "/tmp/x.png",
+        "a\\b.png",
+        "x\0.png",
+    ] {
         assert!(!is_safe_artifact_file_name(bad), "accepted {bad:?}");
     }
 
@@ -350,7 +360,10 @@ fn artifact_names_and_sizes_are_confined() {
         bytes: MAX_ARTIFACT_BYTES + 1,
         ..good
     };
-    assert_eq!(oversized.validate(&policy).unwrap_err(), RuntimeError::TooLarge);
+    assert_eq!(
+        oversized.validate(&policy).unwrap_err(),
+        RuntimeError::TooLarge
+    );
 }
 
 #[test]

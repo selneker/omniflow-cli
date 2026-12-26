@@ -14,8 +14,8 @@ pub mod secret;
 pub mod session;
 
 pub use artifacts::{
-    ArtifactKind, ArtifactPolicy, ArtifactRef, MAX_ARTIFACTS_PER_EXECUTION, MAX_ARTIFACT_BYTES,
-    MAX_ARTIFACT_TOTAL_BYTES, is_safe_artifact_file_name,
+    ArtifactKind, ArtifactPolicy, ArtifactRef, MAX_ARTIFACT_BYTES, MAX_ARTIFACT_TOTAL_BYTES,
+    MAX_ARTIFACTS_PER_EXECUTION, is_safe_artifact_file_name,
 };
 pub use error::RuntimeError;
 pub use exec::{CancelSignal, ExecContext, RuntimeLimits};
@@ -23,7 +23,7 @@ pub use network::{
     HostRule, NetworkPolicy, NetworkScheme, TrustedNetworkConfig, WorkflowNetworkConstraints,
 };
 pub use runtime::{
-    BrowserNavigation, BrowserNavigateRequest, BrowserSession, ExtractRequest, ExtractResponse,
+    BrowserNavigateRequest, BrowserNavigation, BrowserSession, ExtractRequest, ExtractResponse,
     ExtractRule, Header, HttpMethod, HttpRequest, HttpResponse, Runtime,
 };
 pub use secret::{SecretBytes, SecretString};

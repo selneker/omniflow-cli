@@ -442,17 +442,12 @@ fn handle_workflow(core: &mut Core, command: WorkflowCommand) -> CoreResult<()> 
         WorkflowCommand::List { json: as_json } => {
             let workflows = core.list_workflows()?;
             if as_json {
-                return print_json(&Value::Array(
-                    workflows.iter().map(workflow_json).collect(),
-                ));
+                return print_json(&Value::Array(workflows.iter().map(workflow_json).collect()));
             }
             for workflow in workflows {
                 println!(
                     "{}\tupdated_at_ms={}\tcreated_at_ms={}\tid={}",
-                    workflow.name,
-                    workflow.updated_at_ms,
-                    workflow.created_at_ms,
-                    workflow.id
+                    workflow.name, workflow.updated_at_ms, workflow.created_at_ms, workflow.id
                 );
             }
             Ok(())
@@ -468,15 +463,15 @@ fn handle_workflow(core: &mut Core, command: WorkflowCommand) -> CoreResult<()> 
             }
             println!(
                 "workflow '{}' version {} id={} created_at_ms={}",
-                version.workflow_name,
-                version.version,
-                version.id,
-                version.created_at_ms
+                version.workflow_name, version.version, version.id, version.created_at_ms
             );
             println!("{}", serde_json::to_string_pretty(&version.definition)?);
             Ok(())
         }
-        WorkflowCommand::Versions { name, json: as_json } => {
+        WorkflowCommand::Versions {
+            name,
+            json: as_json,
+        } => {
             let versions = core.list_workflow_versions(&name)?;
             if as_json {
                 return print_json(&json!(versions));
@@ -537,7 +532,7 @@ fn validate_run_args(args: &RunArgs) -> CoreResult<()> {
     Ok(())
 }
 
-fn require_runtime<'a>(runtime: Option<&'a dyn Runtime>) -> CoreResult<&'a dyn Runtime> {
+fn require_runtime(runtime: Option<&dyn Runtime>) -> CoreResult<&dyn Runtime> {
     runtime.ok_or_else(|| {
         CoreError::InvalidInput(
             "runtime unavailable: prsocial-runtime crate is not linked into this build".to_owned(),
@@ -630,7 +625,10 @@ fn handle_task(core: &mut Core, command: TaskCommand) -> CoreResult<()> {
             println!("  scheduled_at_ms: {}", task.scheduled_at_ms);
             println!("  timeout_ms: {}", task.timeout_ms);
             if let Some(account) = &task.account_name {
-                println!("  account: {account} persist_session={}", task.persist_session);
+                println!(
+                    "  account: {account} persist_session={}",
+                    task.persist_session
+                );
             }
             println!(
                 "  side_effect_started={} cancel_requested={}",
@@ -678,7 +676,10 @@ fn handle_task(core: &mut Core, command: TaskCommand) -> CoreResult<()> {
         }
         TaskCommand::Cancel { id } => {
             let task = core.request_cancel(&id)?;
-            println!("task {} status={} cancel_requested={}", task.id, task.status, task.cancel_requested);
+            println!(
+                "task {} status={} cancel_requested={}",
+                task.id, task.status, task.cancel_requested
+            );
             Ok(())
         }
         TaskCommand::Retry { id } => {
@@ -786,9 +787,7 @@ fn handle_account(core: &mut Core, command: AccountCommand) -> CoreResult<()> {
         AccountCommand::List { json: as_json } => {
             let accounts = core.list_accounts()?;
             if as_json {
-                return print_json(&Value::Array(
-                    accounts.iter().map(account_json).collect(),
-                ));
+                return print_json(&Value::Array(accounts.iter().map(account_json).collect()));
             }
             for account in accounts {
                 println!(
@@ -801,7 +800,10 @@ fn handle_account(core: &mut Core, command: AccountCommand) -> CoreResult<()> {
             }
             Ok(())
         }
-        AccountCommand::Show { name, json: as_json } => {
+        AccountCommand::Show {
+            name,
+            json: as_json,
+        } => {
             let account = core.get_account(&name)?;
             if as_json {
                 return print_json(&account_json(&account));
@@ -809,7 +811,10 @@ fn handle_account(core: &mut Core, command: AccountCommand) -> CoreResult<()> {
             println!("name: {}", account.name);
             println!("persist_session: {}", account.persist_session);
             println!("has_snapshot: {}", account.snapshot_updated_at_ms.is_some());
-            println!("snapshot_updated_at_ms: {:?}", account.snapshot_updated_at_ms);
+            println!(
+                "snapshot_updated_at_ms: {:?}",
+                account.snapshot_updated_at_ms
+            );
             println!("created_at_ms: {}", account.created_at_ms);
             println!("updated_at_ms: {}", account.updated_at_ms);
             Ok(())

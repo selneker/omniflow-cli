@@ -5,9 +5,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use prsocial_contracts::{
-    ArtifactKind, ArtifactRef, BrowserNavigation, BrowserNavigateRequest, BrowserSession,
-    ExtractRequest, ExtractResponse, Header, HttpMethod, HttpRequest, HttpResponse, NetworkPolicy,
-    NetworkScheme, HostRule, Runtime, RuntimeError, SessionSnapshot, TrustedNetworkConfig,
+    ArtifactKind, ArtifactRef, BrowserNavigateRequest, BrowserNavigation, BrowserSession,
+    ExtractRequest, ExtractResponse, Header, HostRule, HttpMethod, HttpRequest, HttpResponse,
+    NetworkPolicy, NetworkScheme, Runtime, RuntimeError, SessionSnapshot, TrustedNetworkConfig,
 };
 use prsocial_core::{
     Core, CoreConfig, EnqueueTask, ExecutionRecord, RunSummary, Task, Worker, WorkflowDefinition,
@@ -39,7 +39,8 @@ pub fn simple_http_workflow(method: &str, url: &str) -> WorkflowDefinition {
 }
 
 pub fn add_workflow(core: &mut Core, value: Value) -> prsocial_core::WorkflowVersion {
-    core.add_workflow(parse_workflow(value)).expect("add workflow")
+    core.add_workflow(parse_workflow(value))
+        .expect("add workflow")
 }
 
 pub fn enqueue_default(core: &mut Core, workflow: &str) -> Task {
@@ -124,7 +125,9 @@ impl MockRuntime {
                 title: Some("Example".to_owned()),
             })),
             screenshot_plan: Mutex::new(None),
-            snapshot_result: Mutex::new(Ok(SessionSnapshot::from_bytes(b"snapshot-v1".to_vec()).unwrap())),
+            snapshot_result: Mutex::new(Ok(
+                SessionSnapshot::from_bytes(b"snapshot-v1".to_vec()).unwrap()
+            )),
             close_result: Mutex::new(Ok(())),
             http_requests: Mutex::new(Vec::new()),
             extract_requests: Mutex::new(Vec::new()),
@@ -193,7 +196,11 @@ impl MockRuntime {
 }
 
 impl Runtime for MockRuntime {
-    fn http(&self, ctx: &prsocial_contracts::ExecContext, request: HttpRequest) -> Result<HttpResponse, RuntimeError> {
+    fn http(
+        &self,
+        ctx: &prsocial_contracts::ExecContext,
+        request: HttpRequest,
+    ) -> Result<HttpResponse, RuntimeError> {
         ctx.check()?;
         let hook = self.http_hook.lock().unwrap().clone();
         if let Some(hook) = hook {
@@ -260,7 +267,10 @@ impl Runtime for MockRuntime {
     ) -> Result<BrowserNavigation, RuntimeError> {
         ctx.check()?;
         self.browser_urls.lock().unwrap().push(request.url);
-        self.calls.lock().unwrap().push("browser_navigate".to_owned());
+        self.calls
+            .lock()
+            .unwrap()
+            .push("browser_navigate".to_owned());
         self.navigate_result.lock().unwrap().clone()
     }
 
@@ -270,7 +280,10 @@ impl Runtime for MockRuntime {
         _session: &BrowserSession,
     ) -> Result<ArtifactRef, RuntimeError> {
         ctx.check()?;
-        self.calls.lock().unwrap().push("browser_screenshot".to_owned());
+        self.calls
+            .lock()
+            .unwrap()
+            .push("browser_screenshot".to_owned());
         let plan = self
             .screenshot_plan
             .lock()
@@ -309,7 +322,10 @@ impl Runtime for MockRuntime {
         _session: &BrowserSession,
     ) -> Result<SessionSnapshot, RuntimeError> {
         ctx.check()?;
-        self.calls.lock().unwrap().push("browser_snapshot".to_owned());
+        self.calls
+            .lock()
+            .unwrap()
+            .push("browser_snapshot".to_owned());
         self.snapshot_result.lock().unwrap().clone()
     }
 

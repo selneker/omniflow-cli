@@ -25,11 +25,7 @@ fn browser_workflow(core: &mut Core, screenshot: bool) {
     );
 }
 
-fn enqueue_account(
-    core: &mut Core,
-    account: &str,
-    persist_session: bool,
-) -> prsocial_core::Task {
+fn enqueue_account(core: &mut Core, account: &str, persist_session: bool) -> prsocial_core::Task {
     core.enqueue_task(EnqueueTask {
         workflow_name: "browse".to_owned(),
         version: None,
@@ -81,7 +77,9 @@ fn browser_screenshot_is_confined_recorded_and_snapshot_persists_across_tasks() 
     );
     assert!(runtime.calls().contains(&"browser_close".to_owned()));
 
-    runtime.set_snapshot(Ok(SessionSnapshot::from_bytes(b"snapshot-v2".to_vec()).unwrap()));
+    runtime.set_snapshot(Ok(
+        SessionSnapshot::from_bytes(b"snapshot-v2".to_vec()).unwrap()
+    ));
     let task2 = enqueue_account(&mut core, "alice", true);
     let summary = run_all(&mut core, &runtime, &secrets);
     assert_eq!(summary.succeeded, 1);
@@ -115,16 +113,27 @@ fn task_without_persist_session_neither_loads_nor_overwrites_account_snapshot() 
     enqueue_account(&mut core, "alice", true);
     assert_eq!(run_all(&mut core, &runtime, &secrets).succeeded, 1);
     assert_eq!(
-        core.load_account_snapshot("alice").unwrap().unwrap().as_bytes(),
+        core.load_account_snapshot("alice")
+            .unwrap()
+            .unwrap()
+            .as_bytes(),
         b"snapshot-v1"
     );
 
-    runtime.set_snapshot(Ok(SessionSnapshot::from_bytes(b"should-not-save".to_vec()).unwrap()));
+    runtime.set_snapshot(Ok(
+        SessionSnapshot::from_bytes(b"should-not-save".to_vec()).unwrap()
+    ));
     let task = enqueue_account(&mut core, "alice", false);
     assert_eq!(run_all(&mut core, &runtime, &secrets).succeeded, 1);
-    assert_eq!(core.get_task(&task.id).unwrap().status, TaskStatus::Succeeded);
     assert_eq!(
-        core.load_account_snapshot("alice").unwrap().unwrap().as_bytes(),
+        core.get_task(&task.id).unwrap().status,
+        TaskStatus::Succeeded
+    );
+    assert_eq!(
+        core.load_account_snapshot("alice")
+            .unwrap()
+            .unwrap()
+            .as_bytes(),
         b"snapshot-v1"
     );
     let opened = runtime.opened_snapshots();
@@ -148,7 +157,10 @@ fn browser_navigation_failure_closes_session_and_marks_side_effect_started() {
     assert_eq!(task.status, TaskStatus::Failed);
     assert!(task.side_effect_started);
     let calls = runtime.calls();
-    assert_eq!(calls, vec!["browser_open", "browser_navigate", "browser_close"]);
+    assert_eq!(
+        calls,
+        vec!["browser_open", "browser_navigate", "browser_close"]
+    );
     assert!(core.list_task_artifacts(&task.id).unwrap().is_empty());
 }
 
@@ -171,18 +183,33 @@ fn snapshot_too_large_fails_and_preserves_previous_snapshot_and_closes_browser()
     let task = core.get_task(&task.id).unwrap();
     assert_eq!(task.status, TaskStatus::Failed);
     assert_eq!(
-        core.load_account_snapshot("alice").unwrap().unwrap().as_bytes(),
+        core.load_account_snapshot("alice")
+            .unwrap()
+            .unwrap()
+            .as_bytes(),
         b"snapshot-v1"
     );
     assert_eq!(
-        runtime.calls().iter().filter(|call| *call == "browser_close").count(),
+        runtime
+            .calls()
+            .iter()
+            .filter(|call| *call == "browser_close")
+            .count(),
         2
     );
 }
 
 #[test]
 fn malicious_or_mismatched_artifacts_are_rejected_without_metadata() {
-    let invalid_names = ["../escape.png", "a/b.png", "a\\b.png", "", ".", "..", "bad\0.png"];
+    let invalid_names = [
+        "../escape.png",
+        "a/b.png",
+        "a\\b.png",
+        "",
+        ".",
+        "..",
+        "bad\0.png",
+    ];
     let dir = tempfile::tempdir().unwrap();
     let mut core = Core::open(dir.path(), example_config()).unwrap();
     browser_workflow(&mut core, true);
@@ -201,7 +228,10 @@ fn malicious_or_mismatched_artifacts_are_rejected_without_metadata() {
         assert_eq!(run_all(&mut core, &runtime, &secrets).failed, 1, "{name:?}");
         let task = core.get_task(&task.id).unwrap();
         assert_eq!(task.status, TaskStatus::Failed, "{name:?}");
-        assert!(core.list_task_artifacts(&task.id).unwrap().is_empty(), "{name:?}");
+        assert!(
+            core.list_task_artifacts(&task.id).unwrap().is_empty(),
+            "{name:?}"
+        );
     }
     assert!(!core.artifacts_root().join("escape.png").exists());
 
@@ -310,7 +340,8 @@ fn artifact_count_and_total_byte_limits_are_enforced() {
             file_name,
             bytes: 4,
         };
-        let result = core2.record_artifact(&task2.id, &execution_id2, &artifact, &policy2, now_ms());
+        let result =
+            core2.record_artifact(&task2.id, &execution_id2, &artifact, &policy2, now_ms());
         assert_eq!(result.is_ok(), expected_ok);
         if !expected_ok {
             assert!(matches!(result, Err(CoreError::Artifact(_))));

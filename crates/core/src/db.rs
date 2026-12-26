@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -123,7 +124,9 @@ pub struct Core {
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 fn new_id(prefix: &str) -> String {
@@ -373,23 +376,32 @@ impl Core {
     }
 
     pub fn stats(&self) -> CoreResult<Stats> {
-        let mut stats = Stats::default();
-        stats.workflows = count(&self.conn, "SELECT COUNT(*) FROM workflows")?;
-        stats.workflow_versions = count(&self.conn, "SELECT COUNT(*) FROM workflow_versions")?;
-        stats.artifacts = count(&self.conn, "SELECT COUNT(*) FROM artifacts")?;
-        stats.accounts = count(&self.conn, "SELECT COUNT(*) FROM accounts")?;
+        let mut stats = Stats {
+            workflows: count(&self.conn, "SELECT COUNT(*) FROM workflows")?,
+            workflow_versions: count(&self.conn, "SELECT COUNT(*) FROM workflow_versions")?,
+            artifacts: count(&self.conn, "SELECT COUNT(*) FROM artifacts")?,
+            accounts: count(&self.conn, "SELECT COUNT(*) FROM accounts")?,
+            tasks_by_status: BTreeMap::new(),
+            executions_by_status: BTreeMap::new(),
+        };
         let mut stmt = self
             .conn
             .prepare("SELECT status, COUNT(*) FROM tasks GROUP BY status")?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
         for row in rows {
             let (status, value) = row?;
-            stats.tasks_by_status.insert(status, u64::try_from(value).unwrap_or(0));
+            stats
+                .tasks_by_status
+                .insert(status, u64::try_from(value).unwrap_or(0));
         }
         let mut stmt = self
             .conn
             .prepare("SELECT status, COUNT(*) FROM task_executions GROUP BY status")?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
         for row in rows {
             let (status, value) = row?;
             stats
@@ -453,7 +465,10 @@ impl Core {
 
     // ----- workflows -----
 
-    pub fn add_workflow(&mut self, mut definition: WorkflowDefinition) -> CoreResult<WorkflowVersion> {
+    pub fn add_workflow(
+        &mut self,
+        mut definition: WorkflowDefinition,
+    ) -> CoreResult<WorkflowVersion> {
         definition.validate()?;
         let name = definition.name.trim().to_owned();
         definition.name = name.clone();
@@ -466,7 +481,9 @@ impl Core {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let exists: Option<String> = tx
-            .query_row("SELECT id FROM workflows WHERE name=?1", [&name], |row| row.get(0))
+            .query_row("SELECT id FROM workflows WHERE name=?1", [&name], |row| {
+                row.get(0)
+            })
             .optional()?;
         if exists.is_some() {
             return Err(CoreError::Conflict(format!(
@@ -510,10 +527,12 @@ impl Core {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let workflow_id: Option<String> = tx
-            .query_row("SELECT id FROM workflows WHERE name=?1", [&name], |row| row.get(0))
+            .query_row("SELECT id FROM workflows WHERE name=?1", [&name], |row| {
+                row.get(0)
+            })
             .optional()?;
-        let workflow_id = workflow_id
-            .ok_or_else(|| CoreError::NotFound(format!("workflow '{name}'")))?;
+        let workflow_id =
+            workflow_id.ok_or_else(|| CoreError::NotFound(format!("workflow '{name}'")))?;
         let latest: i64 = tx.query_row(
             "SELECT COALESCE(MAX(version), 0) FROM workflow_versions WHERE workflow_id=?1",
             [&workflow_id],
@@ -562,9 +581,9 @@ impl Core {
     }
 
     pub fn list_workflows(&self) -> CoreResult<Vec<Workflow>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, name, created_at_ms, updated_at_ms FROM workflows ORDER BY name ASC")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, created_at_ms, updated_at_ms FROM workflows ORDER BY name ASC",
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok(Workflow {
                 id: row.get(0)?,
@@ -684,7 +703,9 @@ impl Core {
         }
         let now = now_ms();
         let scheduled_at_ms = request.scheduled_at_ms.unwrap_or(now);
-        let max_attempts = request.max_attempts.unwrap_or(self.config.default_max_attempts);
+        let max_attempts = request
+            .max_attempts
+            .unwrap_or(self.config.default_max_attempts);
         if max_attempts == 0 {
             return Err(CoreError::InvalidInput(
                 "max_attempts must be at least 1".to_owned(),
@@ -742,7 +763,11 @@ impl Core {
 
         if let Some(account) = request.account.as_deref() {
             let found: Option<String> = tx
-                .query_row("SELECT name FROM accounts WHERE name=?1", [account], |row| row.get(0))
+                .query_row(
+                    "SELECT name FROM accounts WHERE name=?1",
+                    [account],
+                    |row| row.get(0),
+                )
                 .optional()?;
             if found.is_none() {
                 return Err(CoreError::NotFound(format!("account '{account}'")));
@@ -1053,13 +1078,7 @@ impl Core {
             "UPDATE task_executions
              SET status=?1, finished_at_ms=?2, error=?3
              WHERE id=?4 AND task_id=?5 AND status='running'",
-            params![
-                execution_status.as_str(),
-                now,
-                error,
-                execution_id,
-                task_id
-            ],
+            params![execution_status.as_str(), now, error, execution_id, task_id],
         )?;
         if changed_exec != 1 {
             return Ok(None);
@@ -1116,10 +1135,14 @@ impl Core {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let exists: Option<String> = tx
-            .query_row("SELECT name FROM accounts WHERE name=?1", [name], |row| row.get(0))
+            .query_row("SELECT name FROM accounts WHERE name=?1", [name], |row| {
+                row.get(0)
+            })
             .optional()?;
         if exists.is_some() {
-            return Err(CoreError::Conflict(format!("account '{name}' already exists")));
+            return Err(CoreError::Conflict(format!(
+                "account '{name}' already exists"
+            )));
         }
         tx.execute(
             "INSERT INTO accounts(name, persist_session, created_at_ms, updated_at_ms)
@@ -1201,7 +1224,9 @@ impl Core {
                 "stored snapshot for account '{name}' exceeds the 4 MiB limit"
             )));
         }
-        Ok(Some(SessionSnapshot::from_bytes(bytes).map_err(CoreError::Runtime)?))
+        Ok(Some(
+            SessionSnapshot::from_bytes(bytes).map_err(CoreError::Runtime)?,
+        ))
     }
 
     pub fn clear_account_snapshot(&mut self, name: &str) -> CoreResult<Account> {
@@ -1283,8 +1308,7 @@ impl Core {
                 "artifact directory escaped the Core artifacts root".to_owned(),
             ));
         }
-        let policy =
-            ArtifactPolicy::new(canonical).map_err(|err| CoreError::Runtime(err))?;
+        let policy = ArtifactPolicy::new(canonical).map_err(CoreError::Runtime)?;
         Ok(policy)
     }
 
@@ -1296,9 +1320,7 @@ impl Core {
         policy: &ArtifactPolicy,
         now: i64,
     ) -> CoreResult<ArtifactMeta> {
-        artifact
-            .validate(policy)
-            .map_err(CoreError::Runtime)?;
+        artifact.validate(policy).map_err(CoreError::Runtime)?;
         let canonical_dir = policy.execution_dir.canonicalize()?;
         if canonical_dir != policy.execution_dir
             || !canonical_dir.starts_with(&self.artifacts_root)
@@ -1349,7 +1371,8 @@ impl Core {
             )
             .optional()?;
         match task_fence {
-            Some((status, current)) if status == "running" && current.as_deref() == Some(execution_id) => {}
+            Some((status, current))
+                if status == "running" && current.as_deref() == Some(execution_id) => {}
             _ => {
                 return Err(CoreError::Conflict(
                     "execution fence lost while recording artifact".to_owned(),
@@ -1472,7 +1495,11 @@ fn count(conn: &Connection, sql: &str) -> CoreResult<u64> {
 
 fn query_setting(conn: &Connection, key: &str) -> CoreResult<Option<String>> {
     Ok(conn
-        .query_row("SELECT value_json FROM settings WHERE key=?1", [key], |row| row.get(0))
+        .query_row(
+            "SELECT value_json FROM settings WHERE key=?1",
+            [key],
+            |row| row.get(0),
+        )
         .optional()?)
 }
 

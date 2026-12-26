@@ -54,7 +54,10 @@ impl HostRule {
     pub fn validate(&self) -> Result<(), RuntimeError> {
         let host = self.host.as_str();
         if host.is_empty() || host.len() > 253 || !host.is_ascii() {
-            return Err(RuntimeError::invalid("host-rule", "host rule is empty or not ASCII"));
+            return Err(RuntimeError::invalid(
+                "host-rule",
+                "host rule is empty or not ASCII",
+            ));
         }
         let (base, wildcard) = match host.strip_prefix("*.") {
             Some(rest) => (rest, true),
@@ -90,7 +93,10 @@ impl HostRule {
                 || label.starts_with('-')
                 || label.ends_with('-')
             {
-                return Err(RuntimeError::invalid("host-rule", "invalid DNS label in host rule"));
+                return Err(RuntimeError::invalid(
+                    "host-rule",
+                    "invalid DNS label in host rule",
+                ));
             }
         }
         Ok(())
@@ -262,8 +268,7 @@ fn host_rule_subset_of(candidate: &HostRule, trusted: &HostRule) -> bool {
     }
     if cand_wild {
         return trusted.include_subdomains
-            && (cand_base == trusted.host
-                || cand_base.ends_with(&format!(".{}", trusted.host)));
+            && (cand_base == trusted.host || cand_base.ends_with(&format!(".{}", trusted.host)));
     }
     if candidate.host == trusted.host {
         return !candidate.include_subdomains || trusted.include_subdomains;

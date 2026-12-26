@@ -65,7 +65,10 @@ impl fmt::Debug for HttpRequest {
             .field("method", &self.method)
             .field("url", &"[REDACTED]")
             .field("headers", &self.headers)
-            .field("body_bytes", &self.body.as_ref().map_or(0, SecretBytes::len))
+            .field(
+                "body_bytes",
+                &self.body.as_ref().map_or(0, SecretBytes::len),
+            )
             .finish()
     }
 }

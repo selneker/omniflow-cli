@@ -45,8 +45,8 @@ fn core_state_files_use_private_modes() {
     let mut core = Core::open(&state, CoreConfig::default()).unwrap();
     let state = core.state_dir().to_path_buf();
     assert_eq!(mode(&state), 0o700);
-    assert_eq!(mode(&core.artifacts_root()), 0o700);
-    assert_eq!(mode(&core.db_path()), 0o600);
+    assert_eq!(mode(core.artifacts_root()), 0o700);
+    assert_eq!(mode(core.db_path()), 0o600);
     for suffix in ["-wal", "-shm"] {
         let sidecar = state.join(format!("prsocial.db{suffix}"));
         if sidecar.exists() {
@@ -54,9 +54,7 @@ fn core_state_files_use_private_modes() {
         }
     }
 
-    let policy = core
-        .prepare_execution_artifacts("exec_mode_test")
-        .unwrap();
+    let policy = core.prepare_execution_artifacts("exec_mode_test").unwrap();
     assert_eq!(mode(&policy.execution_dir), 0o700);
 
     let runtime = MockRuntime::new();

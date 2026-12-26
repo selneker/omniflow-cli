@@ -131,7 +131,10 @@ impl StepAction {
                         return Err(invalid_step(step_index, "http header name is invalid"));
                     }
                     if value.bytes().any(|b| b == b'\r' || b == b'\n') {
-                        return Err(invalid_step(step_index, "http header value contains a newline"));
+                        return Err(invalid_step(
+                            step_index,
+                            "http header value contains a newline",
+                        ));
                     }
                 }
             }
@@ -153,7 +156,10 @@ impl StepAction {
                         return Err(invalid_step(step_index, "extract rule is invalid"));
                     }
                     if !names.insert(rule.name.as_str()) {
-                        return Err(invalid_step(step_index, "extract rule names must be unique"));
+                        return Err(invalid_step(
+                            step_index,
+                            "extract rule names must be unique",
+                        ));
                     }
                 }
             }
@@ -203,7 +209,10 @@ impl WorkflowDefinition {
         let mut ids = BTreeSet::new();
         for (index, step) in self.steps.iter().enumerate() {
             if !is_identifier(&step.id) {
-                return Err(invalid_step(index, "step id must be alphanumeric, '_' or '-'"));
+                return Err(invalid_step(
+                    index,
+                    "step id must be alphanumeric, '_' or '-'",
+                ));
             }
             if !ids.insert(step.id.as_str()) {
                 return Err(invalid_step(index, "step ids must be unique"));

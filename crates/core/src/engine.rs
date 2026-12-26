@@ -138,7 +138,10 @@ impl<'a> Worker<'a> {
         task: &Task,
         execution: &ExecutionRecord,
     ) -> CoreResult<AttemptOutcome> {
-        let version = match self.core.get_workflow_version_by_id(&task.workflow_version_id) {
+        let version = match self
+            .core
+            .get_workflow_version_by_id(&task.workflow_version_id)
+        {
             Ok(version) => version,
             Err(err) => {
                 return self.finalize_failure(task, execution, err, false);
@@ -162,12 +165,7 @@ impl<'a> Worker<'a> {
         {
             Ok(policy) => policy,
             Err(err) => {
-                return self.finalize_failure(
-                    task,
-                    execution,
-                    CoreError::Runtime(err),
-                    false,
-                );
+                return self.finalize_failure(task, execution, CoreError::Runtime(err), false);
             }
         };
         let artifacts = match self.core.prepare_execution_artifacts(&execution.id) {
@@ -266,16 +264,18 @@ impl<'a> Worker<'a> {
 
         match &step.action {
             StepAction::Http(http_step) => {
-                let url = render_template(&http_step.url, context, self.secrets)?.expose().to_owned();
+                let url = render_template(&http_step.url, context, self.secrets)?
+                    .expose()
+                    .to_owned();
                 let mut headers = Vec::with_capacity(http_step.headers.len());
                 for (name, template) in &http_step.headers {
                     let value = render_template(template, context, self.secrets)?;
                     headers.push(Header::new(name.clone(), value.into_secret_string()));
                 }
                 let body = match &http_step.body {
-                    Some(template) => Some(
-                        render_template(template, context, self.secrets)?.into_secret_bytes(),
-                    ),
+                    Some(template) => {
+                        Some(render_template(template, context, self.secrets)?.into_secret_bytes())
+                    }
                     None => None,
                 };
                 let method = http_step.method.into();
@@ -451,11 +451,9 @@ impl<'a> Worker<'a> {
         self.mark_side_effect(task, execution, side_effect_started)?;
         let session = self.runtime.browser_open(ctx, snapshot)?;
         let result: CoreResult<Value> = (|| {
-            let navigation = self.runtime.browser_navigate(
-                ctx,
-                &session,
-                BrowserNavigateRequest { url },
-            )?;
+            let navigation =
+                self.runtime
+                    .browser_navigate(ctx, &session, BrowserNavigateRequest { url })?;
             let screenshot = if browser_step.screenshot {
                 let artifact: ArtifactRef = self.runtime.browser_screenshot(ctx, &session)?;
                 let meta = self.core.record_artifact(
@@ -515,9 +513,9 @@ impl<'a> Worker<'a> {
         side_effect_started: &mut bool,
     ) -> CoreResult<()> {
         if !*side_effect_started {
-            let marked =
-                self.core
-                    .mark_side_effect_started(&task.id, &execution.id, now_ms())?;
+            let marked = self
+                .core
+                .mark_side_effect_started(&task.id, &execution.id, now_ms())?;
             if !marked {
                 return Err(CoreError::Conflict(
                     "execution fence lost before side-effecting step".to_owned(),
@@ -661,7 +659,10 @@ fn make_cancel_signal(db_path: &Path, task_id: &str) -> CoreResult<CancelSignal>
 pub struct QueueManager;
 
 impl QueueManager {
-    pub fn enqueue(core: &mut Core, request: crate::model::EnqueueTask) -> CoreResult<EnqueueOutcome> {
+    pub fn enqueue(
+        core: &mut Core,
+        request: crate::model::EnqueueTask,
+    ) -> CoreResult<EnqueueOutcome> {
         core.enqueue_task(request)
     }
 }

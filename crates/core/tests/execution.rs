@@ -140,7 +140,11 @@ fn secrets_expand_in_core_and_never_persist_or_log() {
     assert!(!format!("{:?}", requests[0]).contains(token));
     let task = core.get_task(&task.id).unwrap();
     assert!(!task.input_json.contains(token));
-    assert!(task.last_error.as_deref().is_none_or(|err| !err.contains(token)));
+    assert!(
+        task.last_error
+            .as_deref()
+            .is_none_or(|err| !err.contains(token))
+    );
     for log in core.list_execution_logs(10).unwrap() {
         assert!(!format!("{log:?}").contains(token));
     }
@@ -174,7 +178,11 @@ fn missing_secret_fails_without_calling_runtime_or_persisting_secret() {
     assert!(runtime.http_requests().is_empty());
     let task = core.get_task(&task.id).unwrap();
     assert_eq!(task.status, TaskStatus::Failed);
-    assert!(task.last_error.unwrap().contains("secret not configured: API_TOKEN"));
+    assert!(
+        task.last_error
+            .unwrap()
+            .contains("secret not configured: API_TOKEN")
+    );
     assert!(core.list_task_artifacts(&task.id).unwrap().is_empty());
 }
 
@@ -275,7 +283,10 @@ fn extract_assert_sleep_pipeline_succeeds() {
     let runtime = MockRuntime::new();
     let summary = run_all(&mut core, &runtime, &MapSecretProvider::new());
     assert_eq!(summary.succeeded, 1);
-    assert_eq!(core.get_task(&task.id).unwrap().status, TaskStatus::Succeeded);
+    assert_eq!(
+        core.get_task(&task.id).unwrap().status,
+        TaskStatus::Succeeded
+    );
     assert_eq!(runtime.calls(), vec!["http", "extract"]);
     let extract_requests = runtime.extract_requests();
     assert_eq!(extract_requests.len(), 1);
@@ -383,7 +394,10 @@ fn deadline_interrupts_sleep_and_fails_without_retry() {
     let started = Instant::now();
     let summary = run_all(&mut core, &runtime, &MapSecretProvider::new());
     let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_millis(450), "sleep was not interrupted: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "sleep was not interrupted: {elapsed:?}"
+    );
     assert_eq!(summary.claimed, 1);
     assert_eq!(summary.failed, 1);
     assert_eq!(summary.requeued, 0);

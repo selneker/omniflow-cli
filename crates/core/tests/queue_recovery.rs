@@ -85,9 +85,18 @@ fn scheduler_claims_only_due_tasks_in_schedule_order() {
     let second = core.claim_next_due(now).unwrap().unwrap();
     assert_eq!(second.0.id, later.id);
     assert!(core.claim_next_due(now).unwrap().is_none());
-    assert_eq!(core.get_task(&future.id).unwrap().status, TaskStatus::Queued);
-    assert_eq!(core.get_task(&early.id).unwrap().status, TaskStatus::Running);
-    assert_eq!(core.get_task(&later.id).unwrap().status, TaskStatus::Running);
+    assert_eq!(
+        core.get_task(&future.id).unwrap().status,
+        TaskStatus::Queued
+    );
+    assert_eq!(
+        core.get_task(&early.id).unwrap().status,
+        TaskStatus::Running
+    );
+    assert_eq!(
+        core.get_task(&later.id).unwrap().status,
+        TaskStatus::Running
+    );
 }
 
 #[test]
@@ -223,7 +232,10 @@ fn stale_execution_id_cannot_mark_side_effect_save_snapshot_record_artifact_or_f
     assert_eq!(retried.status, TaskStatus::Queued);
     let (task, exec2) = core.claim_next_due(now_ms()).unwrap().unwrap();
     assert_ne!(exec1.id, exec2.id);
-    assert_eq!(task.current_execution_id.as_deref(), Some(exec2.id.as_str()));
+    assert_eq!(
+        task.current_execution_id.as_deref(),
+        Some(exec2.id.as_str())
+    );
 
     core.create_account("acct", true).unwrap();
     let snapshot = SessionSnapshot::from_bytes(b"snapshot".to_vec()).unwrap();

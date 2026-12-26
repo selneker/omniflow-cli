@@ -93,15 +93,18 @@ impl MapSecretProvider {
     }
 
     pub fn with_secret(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.values
-            .insert(name.into(), SecretString::new(value));
+        self.values.insert(name.into(), SecretString::new(value));
         self
     }
 }
 
 impl fmt::Debug for MapSecretProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "MapSecretProvider {{ entries: {} [REDACTED] }}", self.values.len())
+        write!(
+            f,
+            "MapSecretProvider {{ entries: {} [REDACTED] }}",
+            self.values.len()
+        )
     }
 }
 
@@ -118,9 +121,7 @@ impl SecretProvider for MapSecretProvider {
 pub fn validate_secret_name(name: &str) -> CoreResult<()> {
     if name.is_empty()
         || name.len() > 128
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
         return Err(CoreError::InvalidInput(
             "secret name must be ASCII alphanumeric or '_'".to_owned(),

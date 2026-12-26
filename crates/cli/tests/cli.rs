@@ -93,7 +93,18 @@ fn help_and_invalid_usage_are_clean() {
         .output()
         .unwrap();
     let text = assert_ok(&out);
-    for expected in ["workflow", "enqueue", "run", "task", "logs", "stats", "doctor", "account", "connector", "network"] {
+    for expected in [
+        "workflow",
+        "enqueue",
+        "run",
+        "task",
+        "logs",
+        "stats",
+        "doctor",
+        "account",
+        "connector",
+        "network",
+    ] {
         assert!(text.contains(expected), "help missing {expected}: {text}");
     }
     let out = Command::new(env!("CARGO_BIN_EXE_prsocial"))
@@ -259,10 +270,7 @@ fn accounts_connectors_and_network_configuration_round_trip() {
     let alice = parse_json(&env.run(&["account", "show", "alice", "--json"]));
     assert_eq!(alice["persist_session"], false);
     assert_ok(&env.run(&["account", "clear-snapshot", "alice"]));
-    assert_fails(
-        &env.run(&["account", "create", "alice"]),
-        "already exists",
-    );
+    assert_fails(&env.run(&["account", "create", "alice"]), "already exists");
     assert_fails(
         &env.run(&["account", "set-persist", "alice", "maybe"]),
         "true or false",
@@ -376,7 +384,10 @@ fn run_due_with_unavailable_runtime_does_not_create_state_paths() {
 
     let out = env.run(&["run"]);
     assert_fails(&out, "only 'prsocial run --due' is supported");
-    assert!(!env.state.exists(), "invalid run created the state directory");
+    assert!(
+        !env.state.exists(),
+        "invalid run created the state directory"
+    );
 }
 
 #[test]
@@ -470,6 +481,9 @@ fn cli_workflow_output_never_contains_resolved_secret_values() {
     let shown = assert_ok(&out);
     assert!(shown.contains("{{secret:API_TOKEN}}"));
     assert!(!shown.contains(token));
-    let out = env.run_with_env(&["doctor", "--json"], &[("PRSOCIAL_SECRET_API_TOKEN", token)]);
+    let out = env.run_with_env(
+        &["doctor", "--json"],
+        &[("PRSOCIAL_SECRET_API_TOKEN", token)],
+    );
     assert!(!assert_ok(&out).contains(token));
 }

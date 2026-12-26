@@ -231,8 +231,10 @@ fn templates_render_inputs_steps_vars_and_secrets_without_leaking() {
         "count": 2,
         "flag": true
     }));
-    ctx.vars
-        .insert("token".to_owned(), prsocial_core::Rendered::secret("var-secret"));
+    ctx.vars.insert(
+        "token".to_owned(),
+        prsocial_core::Rendered::secret("var-secret"),
+    );
     ctx.insert_step_output("get", json!({"status": 200, "body": "hello"}));
 
     let rendered = render_template(
