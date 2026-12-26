@@ -3,7 +3,7 @@ use std::path::{Component, Path};
 use crate::{RuntimeError, SessionSnapshot};
 
 pub const MAX_ARTIFACT_BYTES: u64 = 8 * 1024 * 1024;
-pub const MAX_ARTIFACT_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_ARTIFACT_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_ARTIFACTS_PER_EXECUTION: u32 = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

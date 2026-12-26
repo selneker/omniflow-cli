@@ -34,6 +34,10 @@ impl SessionSnapshot {
 
 impl fmt::Debug for SessionSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SessionSnapshot {{ bytes: {} [REDACTED] }}", self.0.len())
+        write!(
+            f,
+            "SessionSnapshot {{ bytes: {} [REDACTED] }}",
+            self.0.len()
+        )
     }
 }
