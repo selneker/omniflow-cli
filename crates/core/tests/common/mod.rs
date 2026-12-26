@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use prsocial_contracts::{
     ArtifactKind, ArtifactRef, BrowserCapabilities, BrowserClickRequest, BrowserExtractMode,
-    BrowserExtractRequest, BrowserExtractResponse, BrowserFillRequest, BrowserNavigateRequest,
-    BrowserNavigation, BrowserOperation, BrowserPressRequest, BrowserSession, BrowserWaitRequest,
+    BrowserExtractRequest, BrowserExtractResponse, BrowserFillRequest, BrowserHttpsEnforcement,
+    BrowserNavigateRequest, BrowserNavigation, BrowserNetworkEnforcement, BrowserOperation,
+    BrowserPressRequest, BrowserSchemeEnforcement, BrowserSession, BrowserWaitRequest,
     BrowserWaitResult, ExtractRequest, ExtractResponse, Header, HostRule, HttpMethod, HttpRequest,
     HttpResponse, NetworkPolicy, NetworkScheme, Runtime, RuntimeError, SessionSnapshot,
     TrustedNetworkConfig,
@@ -336,6 +337,19 @@ impl Runtime for MockRuntime {
         BrowserCapabilities {
             available: true,
             network_policy_enforced: true,
+            network_enforcement: BrowserNetworkEnforcement {
+                http: BrowserSchemeEnforcement {
+                    destination: true,
+                    response_size: true,
+                    redirect_limit: true,
+                },
+                https: BrowserHttpsEnforcement {
+                    connect_authority: true,
+                    origin_destination: true,
+                    response_size: true,
+                    redirect_limit: true,
+                },
+            },
             operations: [
                 BrowserOperation::Open,
                 BrowserOperation::Navigate,

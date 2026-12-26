@@ -5,11 +5,12 @@ use std::time::{Duration, Instant};
 use prsocial_contracts::{
     ArtifactKind, ArtifactPolicy, ArtifactRef, BrowserCapabilities, BrowserClickRequest,
     BrowserExtractMode, BrowserExtractRequest, BrowserExtractResponse, BrowserExtractRule,
-    BrowserFillRequest, BrowserKeyModifier, BrowserNavigateRequest, BrowserNavigation,
-    BrowserOperation, BrowserPressRequest, BrowserSession, BrowserWaitCondition,
-    BrowserWaitRequest, BrowserWaitResult, BrowserWaitTarget, CancelSignal, ExecContext, HostRule,
-    HttpMethod, HttpRequest, HttpResponse, MAX_ARTIFACT_BYTES, MAX_SESSION_SNAPSHOT_BYTES,
-    NetworkPolicy, NetworkScheme, Runtime, RuntimeError, RuntimeLimits, SecretBytes, SecretString,
+    BrowserFillRequest, BrowserHttpsEnforcement, BrowserKeyModifier, BrowserNavigateRequest,
+    BrowserNavigation, BrowserNetworkEnforcement, BrowserOperation, BrowserPressRequest,
+    BrowserSchemeEnforcement, BrowserSession, BrowserWaitCondition, BrowserWaitRequest,
+    BrowserWaitResult, BrowserWaitTarget, CancelSignal, ExecContext, HostRule, HttpMethod,
+    HttpRequest, HttpResponse, MAX_ARTIFACT_BYTES, MAX_SESSION_SNAPSHOT_BYTES, NetworkPolicy,
+    NetworkScheme, Runtime, RuntimeError, RuntimeLimits, SecretBytes, SecretString,
     SessionSnapshot, TrustedNetworkConfig, WorkflowNetworkConstraints, is_safe_artifact_file_name,
 };
 
@@ -486,9 +487,322 @@ fn default_browser_capabilities_are_fail_closed() {
     let caps = BrowserCapabilities::default();
     assert!(!caps.available);
     assert!(!caps.network_policy_enforced);
+    assert_eq!(
+        caps.network_enforcement,
+        BrowserNetworkEnforcement::default()
+    );
+    assert!(!caps.network_enforcement.http.destination);
+    assert!(!caps.network_enforcement.http.response_size);
+    assert!(!caps.network_enforcement.http.redirect_limit);
+    assert!(!caps.network_enforcement.https.connect_authority);
+    assert!(!caps.network_enforcement.https.origin_destination);
+    assert!(!caps.network_enforcement.https.response_size);
+    assert!(!caps.network_enforcement.https.redirect_limit);
+    assert!(!caps.network_enforcement.legacy_network_policy_enforced());
     assert!(caps.operations.is_empty());
     assert!(caps.extract_modes.is_empty());
     assert_eq!(LegacyRuntime.browser_capabilities(), caps);
+    assert!(caps.validate().is_ok());
+}
+
+fn assert_invalid_browser_capabilities(result: Result<(), RuntimeError>) {
+    match result {
+        Err(RuntimeError::InvalidInput { code, .. }) => assert_eq!(code, "browser-capabilities"),
+        other => panic!("expected invalid browser-capabilities, got {other:?}"),
+    }
+}
+
+#[test]
+fn browser_capabilities_try_new_derives_legacy_boolean_and_accepts_partial_guarantees() {
+    let http_partial = BrowserNetworkEnforcement {
+        http: BrowserSchemeEnforcement {
+            destination: true,
+            response_size: true,
+            redirect_limit: false,
+        },
+        ..BrowserNetworkEnforcement::default()
+    };
+    let caps =
+        BrowserCapabilities::try_new(true, http_partial, BTreeSet::new(), BTreeSet::new()).unwrap();
+    assert!(!caps.network_policy_enforced);
+    assert!(caps.network_enforcement.http.response_size);
+    assert!(caps.validate().is_ok());
+
+    let connect_only = BrowserNetworkEnforcement {
+        https: BrowserHttpsEnforcement {
+            connect_authority: true,
+            ..BrowserHttpsEnforcement::default()
+        },
+        ..BrowserNetworkEnforcement::default()
+    };
+    let caps =
+        BrowserCapabilities::try_new(true, connect_only, BTreeSet::new(), BTreeSet::new()).unwrap();
+    assert!(!caps.network_policy_enforced);
+    assert!(caps.network_enforcement.https.connect_authority);
+    assert!(!caps.network_enforcement.https.origin_destination);
+    assert!(caps.validate().is_ok());
+
+    let full_destination = BrowserNetworkEnforcement {
+        http: BrowserSchemeEnforcement {
+            destination: true,
+            ..BrowserSchemeEnforcement::default()
+        },
+        https: BrowserHttpsEnforcement {
+            connect_authority: true,
+            origin_destination: true,
+            ..BrowserHttpsEnforcement::default()
+        },
+    };
+    let caps =
+        BrowserCapabilities::try_new(true, full_destination, BTreeSet::new(), BTreeSet::new())
+            .unwrap();
+    assert!(caps.network_policy_enforced);
+    assert!(caps.validate().is_ok());
+}
+
+#[test]
+fn browser_capabilities_validate_rejects_inconsistent_legacy_boolean() {
+    let wire_true = BrowserCapabilities {
+        available: true,
+        network_policy_enforced: true,
+        network_enforcement: BrowserNetworkEnforcement {
+            http: BrowserSchemeEnforcement {
+                destination: true,
+                ..BrowserSchemeEnforcement::default()
+            },
+            ..BrowserNetworkEnforcement::default()
+        },
+        ..BrowserCapabilities::default()
+    };
+    assert_invalid_browser_capabilities(wire_true.validate());
+
+    let missing_true = BrowserCapabilities {
+        available: true,
+        network_policy_enforced: false,
+        network_enforcement: BrowserNetworkEnforcement {
+            http: BrowserSchemeEnforcement {
+                destination: true,
+                ..BrowserSchemeEnforcement::default()
+            },
+            https: BrowserHttpsEnforcement {
+                connect_authority: true,
+                origin_destination: true,
+                ..BrowserHttpsEnforcement::default()
+            },
+        },
+        ..BrowserCapabilities::default()
+    };
+    assert_invalid_browser_capabilities(missing_true.validate());
+}
+
+#[test]
+fn browser_capabilities_validate_rejects_origin_destination_without_connect_authority() {
+    let caps = BrowserCapabilities {
+        available: true,
+        network_policy_enforced: false,
+        network_enforcement: BrowserNetworkEnforcement {
+            https: BrowserHttpsEnforcement {
+                origin_destination: true,
+                ..BrowserHttpsEnforcement::default()
+            },
+            ..BrowserNetworkEnforcement::default()
+        },
+        ..BrowserCapabilities::default()
+    };
+    assert_invalid_browser_capabilities(caps.validate());
+}
+
+#[test]
+fn browser_capabilities_validate_rejects_enforcement_while_unavailable() {
+    let caps = BrowserCapabilities {
+        available: false,
+        network_policy_enforced: false,
+        network_enforcement: BrowserNetworkEnforcement {
+            http: BrowserSchemeEnforcement {
+                destination: true,
+                ..BrowserSchemeEnforcement::default()
+            },
+            ..BrowserNetworkEnforcement::default()
+        },
+        ..BrowserCapabilities::default()
+    };
+    assert_invalid_browser_capabilities(caps.validate());
+    assert!(
+        BrowserCapabilities::try_new(
+            false,
+            caps.network_enforcement,
+            BTreeSet::new(),
+            BTreeSet::new(),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn browser_capabilities_validate_rejects_unavailable_operations_and_extract_modes() {
+    let with_operation = BrowserCapabilities {
+        available: false,
+        operations: [BrowserOperation::Open].into_iter().collect(),
+        ..BrowserCapabilities::default()
+    };
+    assert_invalid_browser_capabilities(with_operation.validate());
+
+    let with_extract_mode = BrowserCapabilities {
+        available: false,
+        extract_modes: [BrowserExtractMode::Text].into_iter().collect(),
+        ..BrowserCapabilities::default()
+    };
+    assert_invalid_browser_capabilities(with_extract_mode.validate());
+}
+
+#[test]
+fn connect_authority_alone_does_not_enable_legacy_network_policy_enforced() {
+    let enforcement = BrowserNetworkEnforcement {
+        http: BrowserSchemeEnforcement {
+            destination: true,
+            ..BrowserSchemeEnforcement::default()
+        },
+        https: BrowserHttpsEnforcement {
+            connect_authority: true,
+            ..BrowserHttpsEnforcement::default()
+        },
+    };
+    assert!(enforcement.https.connect_authority);
+    assert!(!enforcement.https.origin_destination);
+    assert!(!enforcement.legacy_network_policy_enforced());
+
+    let caps = BrowserCapabilities {
+        available: true,
+        network_policy_enforced: enforcement.legacy_network_policy_enforced(),
+        network_enforcement: enforcement,
+        ..BrowserCapabilities::default()
+    };
+    assert!(!caps.network_policy_enforced);
+}
+
+#[test]
+fn http_and_https_enforcement_guarantees_remain_independent() {
+    let http_only = BrowserNetworkEnforcement {
+        http: BrowserSchemeEnforcement {
+            destination: true,
+            response_size: true,
+            redirect_limit: true,
+        },
+        ..BrowserNetworkEnforcement::default()
+    };
+    assert!(http_only.http.destination);
+    assert!(!http_only.https.connect_authority);
+    assert!(!http_only.https.origin_destination);
+    assert!(!http_only.https.response_size);
+    assert!(!http_only.https.redirect_limit);
+    assert!(!http_only.legacy_network_policy_enforced());
+
+    let https_only = BrowserNetworkEnforcement {
+        https: BrowserHttpsEnforcement {
+            connect_authority: true,
+            origin_destination: true,
+            response_size: true,
+            redirect_limit: true,
+        },
+        ..BrowserNetworkEnforcement::default()
+    };
+    assert!(!https_only.http.destination);
+    assert!(https_only.https.connect_authority);
+    assert!(https_only.https.origin_destination);
+    assert!(!https_only.legacy_network_policy_enforced());
+}
+
+#[test]
+fn https_origin_destination_requires_explicit_connect_authority() {
+    let https = BrowserHttpsEnforcement {
+        connect_authority: true,
+        origin_destination: true,
+        ..BrowserHttpsEnforcement::default()
+    };
+    assert!(https.connect_authority);
+    assert!(https.origin_destination);
+
+    // CONNECT authority is a prerequisite, never an origin-destination claim.
+    let connect_only = BrowserHttpsEnforcement {
+        connect_authority: true,
+        ..BrowserHttpsEnforcement::default()
+    };
+    assert!(connect_only.connect_authority);
+    assert!(!connect_only.origin_destination);
+}
+
+#[test]
+fn response_and_redirect_flags_do_not_imply_destination_enforcement() {
+    let enforcement = BrowserNetworkEnforcement {
+        http: BrowserSchemeEnforcement {
+            destination: false,
+            response_size: true,
+            redirect_limit: true,
+        },
+        https: BrowserHttpsEnforcement {
+            connect_authority: false,
+            origin_destination: false,
+            response_size: true,
+            redirect_limit: true,
+        },
+    };
+    assert!(!enforcement.http.destination);
+    assert!(!enforcement.https.connect_authority);
+    assert!(!enforcement.https.origin_destination);
+    assert!(!enforcement.legacy_network_policy_enforced());
+}
+
+#[test]
+fn legacy_network_policy_enforced_requires_http_and_https_origin_enforcement() {
+    let full = BrowserNetworkEnforcement {
+        http: BrowserSchemeEnforcement {
+            destination: true,
+            ..BrowserSchemeEnforcement::default()
+        },
+        https: BrowserHttpsEnforcement {
+            connect_authority: true,
+            origin_destination: true,
+            ..BrowserHttpsEnforcement::default()
+        },
+    };
+    assert!(full.legacy_network_policy_enforced());
+
+    let connect_only = BrowserNetworkEnforcement {
+        https: BrowserHttpsEnforcement {
+            connect_authority: true,
+            origin_destination: false,
+            ..BrowserHttpsEnforcement::default()
+        },
+        ..full
+    };
+    assert!(!connect_only.legacy_network_policy_enforced());
+
+    let http_only = BrowserNetworkEnforcement {
+        http: BrowserSchemeEnforcement {
+            destination: true,
+            ..BrowserSchemeEnforcement::default()
+        },
+        ..BrowserNetworkEnforcement::default()
+    };
+    assert!(!http_only.legacy_network_policy_enforced());
+}
+
+#[test]
+fn unavailable_browser_capabilities_are_empty_and_false() {
+    for caps in [
+        BrowserCapabilities::default(),
+        LegacyRuntime.browser_capabilities(),
+    ] {
+        assert!(!caps.available);
+        assert!(!caps.network_policy_enforced);
+        assert_eq!(
+            caps.network_enforcement,
+            BrowserNetworkEnforcement::default()
+        );
+        assert!(caps.operations.is_empty());
+        assert!(caps.extract_modes.is_empty());
+        assert!(caps.validate().is_ok());
+    }
 }
 
 #[test]

@@ -130,7 +130,19 @@ pub struct NetworkPolicy {
     pub schemes: BTreeSet<NetworkScheme>,
     pub allowed_hosts: Vec<HostRule>,
     pub allowed_ports: BTreeSet<u16>,
+    /// Maximum redirect responses followed per request chain for
+    /// `Runtime::http`. Browser traffic honors this only when the matching
+    /// `BrowserCapabilities::network_enforcement` scheme `redirect_limit` is
+    /// true. A redirect chain crossing schemes requires `redirect_limit` for
+    /// both scheme families and destination authorization for the target
+    /// scheme (`http.destination` or `https.origin_destination`); otherwise the
+    /// hop must be refused. `0` means no redirects are followed.
     pub max_redirects: u8,
+    /// Maximum decoded response body bytes per individual HTTP response for
+    /// `Runtime::http`. Browser traffic honors this only when the matching
+    /// `BrowserCapabilities::network_enforcement` scheme `response_size` is
+    /// true. HTTPS guarantees cannot be inferred from opaque CONNECT tunnel
+    /// authorization.
     pub max_response_bytes: u64,
     pub default_allow_public: bool,
     pub allow_private_addresses: bool,

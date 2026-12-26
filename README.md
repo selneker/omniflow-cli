@@ -245,9 +245,21 @@ artifact metadata only; it never prints session snapshot contents.
   `browser_screenshot`, `browser_snapshot`, `browser_close`. The interactive
   Browser methods default to `Unsupported` in the trait; Core calls them
   directly and does not gate workflows on `browser_capabilities`.
-  `ExecContext` carries one monotonic deadline shared across steps, the narrowed
-  network policy, and a cancellation probe. Cancellation takes precedence over
-  deadline.
+  Browser capability enforcement is fail-closed and per scheme: the legacy
+  `network_policy_enforced` alias equals `http.destination &&
+  https.origin_destination`; `https.connect_authority` only authorizes CONNECT
+  tunnel endpoints and never implies HTTPS/WSS `origin_destination`, which
+  covers logical HTTPS and WSS origin requests; response-size covers decoded
+  HTTP response bodies per response, not WebSocket messages or frames, and
+  redirect-limit covers HTTP redirect chains, not WebSocket exchanges. The
+  HTTP/WS fields likewise exclude WebSocket traffic from response-size and
+  redirect-limit guarantees. Opaque CONNECT does not expose encrypted payloads.
+  Response-size and redirect-limit flags are independent, partial guarantees
+  never imply broader ones, `BrowserCapabilities::try_new` derives the legacy
+  alias, and `validate` rejects inconsistent declarations.
+  `ExecContext` carries one monotonic deadline shared across steps, the
+  narrowed network policy, and a cancellation probe. Cancellation takes
+  precedence over deadline.
 - **SQLite:** schema migrations are versioned (`schema_migrations`, currently
   version 1) with WAL mode, foreign keys, busy timeout, and private file modes
   (state/artifact directories `0700`; DB, sidecars, and worker lock `0600` on
