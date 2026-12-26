@@ -6,8 +6,8 @@ use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -152,13 +152,7 @@ impl BrowserHandle {
         let child = command
             .spawn()
             .map_err(|_| RuntimeError::internal("browser", "could not start browser"))?;
-        let pgid = child.id() as i32;
-        let mut process = ProcessGuard {
-            child,
-            pgid,
-            grace: ctx.limits.shutdown_grace,
-            terminated: false,
-        };
+        let process = ProcessGuard::new(child, ctx.limits.shutdown_grace);
 
         let port_file = profile.path().join("DevToolsActivePort");
         let deadline = Instant::now() + LAUNCH_TIMEOUT.min(ctx.remaining());
@@ -195,14 +189,14 @@ impl BrowserHandle {
         ctx.check()?;
         let browser = finish_guarded(
             ctx,
-            with_watchdog(pgid, ctx, || {
+            with_watchdog(&process, ctx, || {
                 Browser::connect_with_timeout(ws_url, BROWSER_IDLE_TIMEOUT)
                     .map_err(|_| RuntimeError::protocol("browser", "could not connect to browser"))
             }),
         )?;
         let tab = finish_guarded(
             ctx,
-            with_watchdog(pgid, ctx, || {
+            with_watchdog(&process, ctx, || {
                 browser
                     .new_tab()
                     .map_err(|_| RuntimeError::protocol("browser", "could not create browser tab"))
@@ -217,9 +211,10 @@ impl BrowserHandle {
             policy: ctx.network.clone(),
         };
         if let Some(snapshot) = snapshot {
+            let process = handle.process.clone();
             finish_guarded(
                 ctx,
-                with_watchdog(pgid, ctx, || handle.import_cookies(snapshot)),
+                with_watchdog(&process, ctx, || handle.import_cookies(snapshot)),
             )?;
         }
         Ok(handle)
@@ -243,8 +238,8 @@ impl BrowserHandle {
         let timeout = action_timeout(ctx)?;
         self.tab.set_default_timeout(timeout);
         let tab = Arc::clone(&self.tab);
-        let pgid = self.process.pgid;
-        let result = with_watchdog(pgid, ctx, || {
+        let process = self.process.clone();
+        let result = with_watchdog(&process, ctx, || {
             tab.navigate_to(target.url.as_str())
                 .map_err(|_| RuntimeError::transport("browser-navigate", "navigation failed"))?;
             tab.wait_until_navigated()
@@ -272,8 +267,8 @@ impl BrowserHandle {
         let timeout = action_timeout(ctx)?;
         self.tab.set_default_timeout(timeout);
         let tab = Arc::clone(&self.tab);
-        let pgid = self.process.pgid;
-        let result = with_watchdog(pgid, ctx, || {
+        let process = self.process.clone();
+        let result = with_watchdog(&process, ctx, || {
             let element = find_exact(&tab, &request.selector, ctx)?;
             element
                 .click()
@@ -294,8 +289,8 @@ impl BrowserHandle {
         let timeout = action_timeout(ctx)?;
         self.tab.set_default_timeout(timeout);
         let tab = Arc::clone(&self.tab);
-        let pgid = self.process.pgid;
-        let result = with_watchdog(pgid, ctx, || {
+        let process = self.process.clone();
+        let result = with_watchdog(&process, ctx, || {
             let element = find_exact(&tab, &request.selector, ctx)?;
             let object = element
                 .call_js_fn(
@@ -326,7 +321,7 @@ impl BrowserHandle {
         let timeout = action_timeout(ctx)?;
         self.tab.set_default_timeout(timeout);
         let tab = Arc::clone(&self.tab);
-        let pgid = self.process.pgid;
+        let process = self.process.clone();
         let key = if request.key == "Space" {
             " ".to_owned()
         } else {
@@ -343,7 +338,7 @@ impl BrowserHandle {
             })
             .collect();
         let selector = request.selector.clone();
-        let result = with_watchdog(pgid, ctx, || {
+        let result = with_watchdog(&process, ctx, || {
             if let Some(selector) = selector.as_deref() {
                 let element = find_exact(&tab, selector, ctx)?;
                 element
@@ -373,8 +368,8 @@ impl BrowserHandle {
         let budget = request.wait_budget(ctx)?;
         self.tab.set_default_timeout(budget);
         let tab = Arc::clone(&self.tab);
-        let pgid = self.process.pgid;
-        let result = with_watchdog(pgid, ctx, || match &request.target {
+        let process = self.process.clone();
+        let result = with_watchdog(&process, ctx, || match &request.target {
             BrowserWaitTarget::Navigation => wait_navigation(&tab, ctx),
             BrowserWaitTarget::Selector(selector) => {
                 wait_selector(&tab, selector, request.condition, ctx, budget)
@@ -394,8 +389,8 @@ impl BrowserHandle {
         let timeout = action_timeout(ctx)?;
         self.tab.set_default_timeout(timeout);
         let tab = Arc::clone(&self.tab);
-        let pgid = self.process.pgid;
-        let result = with_watchdog(pgid, ctx, || extract_from_tab(&tab, ctx, &request));
+        let process = self.process.clone();
+        let result = with_watchdog(&process, ctx, || extract_from_tab(&tab, ctx, &request));
         finish_guarded(ctx, result)
     }
 
@@ -405,8 +400,8 @@ impl BrowserHandle {
         let timeout = action_timeout(ctx)?;
         self.tab.set_default_timeout(timeout);
         let tab = Arc::clone(&self.tab);
-        let pgid = self.process.pgid;
-        let result = with_watchdog(pgid, ctx, || {
+        let process = self.process.clone();
+        let result = with_watchdog(&process, ctx, || {
             tab.capture_screenshot(Page::CaptureScreenshotFormatOption::Png, None, None, true)
                 .map_err(|_| RuntimeError::protocol("browser-screenshot", "screenshot failed"))
         });
@@ -425,8 +420,8 @@ impl BrowserHandle {
         let timeout = action_timeout(ctx)?;
         self.tab.set_default_timeout(timeout);
         let tab = Arc::clone(&self.tab);
-        let pgid = self.process.pgid;
-        let result = with_watchdog(pgid, ctx, || {
+        let process = self.process.clone();
+        let result = with_watchdog(&process, ctx, || {
             tab.get_cookies()
                 .map_err(|_| RuntimeError::protocol("browser-session", "cookie snapshot failed"))
         });
@@ -495,50 +490,99 @@ impl Drop for BrowserHandle {
     }
 }
 
+#[derive(Clone)]
 struct ProcessGuard {
-    child: Child,
+    inner: Arc<ProcessGroup>,
+}
+
+struct ProcessGroup {
     pgid: i32,
+    child: Mutex<Child>,
     grace: Duration,
-    terminated: bool,
+    finished: Mutex<bool>,
 }
 
 impl ProcessGuard {
-    fn child_exited(&mut self) -> std::io::Result<bool> {
-        Ok(self.child.try_wait()?.is_some())
+    fn new(child: Child, grace: Duration) -> Self {
+        let pgid = child.id() as i32;
+        Self {
+            inner: Arc::new(ProcessGroup {
+                pgid,
+                child: Mutex::new(child),
+                grace,
+                finished: Mutex::new(false),
+            }),
+        }
     }
 
-    fn terminate(&mut self) {
-        if self.terminated {
-            return;
-        }
-        self.terminated = true;
-        let status = self.child.try_wait();
-        if matches!(status, Ok(Some(_))) {
-            return;
-        }
-        signal_group(self.pgid, Signal::SIGTERM);
-        let deadline = Instant::now() + self.grace;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(25));
-                }
-                Err(_) => break,
-            }
-        }
-        signal_group(self.pgid, Signal::SIGKILL);
-        let _ = self.child.wait();
+    fn child_exited(&self) -> std::io::Result<bool> {
+        let mut child = lock_unpoisoned(&self.inner.child);
+        Ok(child.try_wait()?.is_some())
+    }
+
+    fn terminate(&self) -> bool {
+        self.inner.terminate()
     }
 }
 
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
-        self.terminate();
+        let _ = self.inner.terminate();
     }
+}
+
+impl ProcessGroup {
+    fn terminate(&self) -> bool {
+        let mut finished = lock_unpoisoned(&self.finished);
+        if *finished {
+            return !group_exists(self.pgid);
+        }
+        let mut child = lock_unpoisoned(&self.child);
+        let grace_deadline = Instant::now() + self.grace;
+        signal_group(self.pgid, Signal::SIGTERM);
+        loop {
+            let child_done = child
+                .try_wait()
+                .map(|status| status.is_some())
+                .unwrap_or(true);
+            if child_done && !group_exists(self.pgid) {
+                *finished = true;
+                return true;
+            }
+            if Instant::now() >= grace_deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        signal_group(self.pgid, Signal::SIGKILL);
+        let kill_deadline = Instant::now() + self.grace.max(Duration::from_millis(500));
+        loop {
+            let child_done = child
+                .try_wait()
+                .map(|status| status.is_some())
+                .unwrap_or(true);
+            if child_done && !group_exists(self.pgid) {
+                *finished = true;
+                return true;
+            }
+            if Instant::now() >= kill_deadline {
+                let child_done = child
+                    .try_wait()
+                    .map(|status| status.is_some())
+                    .unwrap_or(true);
+                let gone = !group_exists(self.pgid);
+                *finished = true;
+                return child_done && gone;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn signal_group(pgid: i32, signal: Signal) {
@@ -547,26 +591,31 @@ fn signal_group(pgid: i32, signal: Signal) {
     let _ = killpg(Pid::from_raw(pgid), signal);
 }
 
-fn with_watchdog<F, T>(pgid: i32, ctx: &ExecContext, action: F) -> Result<T, RuntimeError>
+fn group_exists(pgid: i32) -> bool {
+    match killpg(Pid::from_raw(pgid), None) {
+        Ok(()) => true,
+        Err(nix::errno::Errno::ESRCH) => false,
+        Err(_) => true,
+    }
+}
+
+fn with_watchdog<F, T>(
+    process: &ProcessGuard,
+    ctx: &ExecContext,
+    action: F,
+) -> Result<T, RuntimeError>
 where
     F: FnOnce() -> Result<T, RuntimeError>,
 {
     let done = Arc::new(AtomicBool::new(false));
     let thread_done = Arc::clone(&done);
     let deadline = ctx.deadline;
-    let grace = ctx.limits.shutdown_grace;
+    let process = process.clone();
     thread::scope(|scope| {
         let handle = scope.spawn(move || {
             while !thread_done.load(Ordering::Acquire) {
                 if Instant::now() >= deadline || ctx.is_cancelled() {
-                    signal_group(pgid, Signal::SIGTERM);
-                    let kill_at = Instant::now() + grace;
-                    while !thread_done.load(Ordering::Acquire) && Instant::now() < kill_at {
-                        thread::sleep(Duration::from_millis(20));
-                    }
-                    if !thread_done.load(Ordering::Acquire) {
-                        signal_group(pgid, Signal::SIGKILL);
-                    }
+                    let _ = process.terminate();
                     return;
                 }
                 thread::sleep(Duration::from_millis(20));
@@ -877,4 +926,110 @@ fn write_artifact(
         }
     }
     Err(RuntimeError::TooLarge)
+}
+
+#[cfg(test)]
+mod process_group_tests {
+    use super::{ProcessGuard, group_exists};
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+    use std::fs;
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Child, Command};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn spawn_group(script: &str) -> (Child, tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("helper.pid");
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(script).arg("sh").arg(&pid_path);
+        command.process_group(0);
+        let child = command.spawn().unwrap();
+        (child, dir, pid_path)
+    }
+
+    fn read_pid(path: &Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(contents) = fs::read_to_string(path) {
+                if let Ok(pid) = contents.trim().parse::<u32>() {
+                    return pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "helper pid was not written");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        match kill(Pid::from_raw(pid as i32), None) {
+            Ok(()) => true,
+            Err(nix::errno::Errno::ESRCH) => false,
+            Err(_) => true,
+        }
+    }
+
+    #[test]
+    fn terminate_kills_helpers_after_leader_exited() {
+        let (child, _dir, pid_path) = spawn_group("sleep 30 & echo $! > \"$1\"; exit 0");
+        let guard = ProcessGuard::new(child, Duration::from_millis(300));
+        let pgid = guard.inner.pgid;
+        let helper = read_pid(&pid_path);
+        assert!(pid_alive(helper));
+        assert!(guard.terminate());
+        assert!(!group_exists(pgid));
+        assert!(!pid_alive(helper));
+        assert!(guard.terminate());
+    }
+
+    #[test]
+    fn terminate_escalates_to_sigkill_after_grace() {
+        let (child, _dir, pid_path) =
+            spawn_group("trap '' TERM; sleep 30 & echo $! > \"$1\"; wait");
+        let guard = ProcessGuard::new(child, Duration::from_millis(150));
+        let pgid = guard.inner.pgid;
+        let helper = read_pid(&pid_path);
+        let started = Instant::now();
+        assert!(guard.terminate());
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(!group_exists(pgid));
+        assert!(!pid_alive(helper));
+    }
+
+    #[test]
+    fn concurrent_termination_is_idempotent() {
+        let (child, _dir, _pid_path) = spawn_group("sleep 30");
+        let guard = ProcessGuard::new(child, Duration::from_millis(200));
+        let pgid = guard.inner.pgid;
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let guard = guard.clone();
+                thread::spawn(move || guard.terminate())
+            })
+            .collect();
+        for handle in threads {
+            assert!(handle.join().unwrap());
+        }
+        assert!(!group_exists(pgid));
+        assert!(guard.terminate());
+    }
+
+    #[test]
+    fn terminate_is_safe_after_natural_exit() {
+        let (child, _dir, _pid_path) = spawn_group("exit 0");
+        let guard = Arc::new(ProcessGuard::new(child, Duration::from_millis(200)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !guard.child_exited().unwrap() {
+            assert!(Instant::now() < deadline, "child did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let pgid = guard.inner.pgid;
+        assert!(guard.terminate());
+        assert!(!group_exists(pgid));
+        assert!(guard.terminate());
+    }
 }
