@@ -270,7 +270,12 @@ impl BrowserHandle {
             let before = navigation.sequence();
             tab.navigate_to(&url)
                 .map_err(|_| RuntimeError::transport("browser-navigate", "navigation failed"))?;
-            navigation.wait_for_new_navigation(before, &action_ctx, timeout)?;
+            navigation.wait_for_new_navigation(
+                before,
+                &action_ctx,
+                timeout,
+                action_ctx.network.max_redirects,
+            )?;
             Ok(BrowserNavigation {
                 final_url: tab.get_url(),
                 status: None,

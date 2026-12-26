@@ -325,3 +325,64 @@ fn navigation_waits_correlate_redirects_timeouts_and_interactions() {
 
     host.browser_close(&ctx, &session).unwrap();
 }
+
+#[test]
+fn navigation_redirect_limit_is_counted_and_enforced() {
+    let chrome = chrome_path();
+    assert!(chrome.is_file());
+    let fixture = Fixture::start();
+    let artifact_dir = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::new_with_test_enforcement(RuntimeConfig {
+        browser_path: Some(chrome),
+        browser_allow_no_sandbox: false,
+        extra_ca_bundle: None,
+    })
+    .unwrap();
+    let origin = format!("http://localhost:{}", fixture.port);
+
+    let mut allowed_policy = fixture.policy();
+    allowed_policy.max_redirects = 2;
+    let allowed_ctx = ExecContext::new(
+        Instant::now() + Duration::from_secs(30),
+        allowed_policy,
+        ArtifactPolicy::new(artifact_dir.path()).unwrap(),
+        RuntimeLimits::default(),
+        CancelSignal::never(),
+    );
+    let session = host.browser_open(&allowed_ctx, None).unwrap();
+    host.browser_navigate(
+        &allowed_ctx,
+        &session,
+        BrowserNavigateRequest {
+            url: format!("{origin}/r1"),
+        },
+    )
+    .unwrap();
+    assert_eq!(page_text(&host, &allowed_ctx, &session), "final");
+    host.browser_close(&allowed_ctx, &session).unwrap();
+
+    let mut tight_policy = fixture.policy();
+    tight_policy.max_redirects = 1;
+    let tight_ctx = ExecContext::new(
+        Instant::now() + Duration::from_secs(30),
+        tight_policy,
+        ArtifactPolicy::new(artifact_dir.path()).unwrap(),
+        RuntimeLimits::default(),
+        CancelSignal::never(),
+    );
+    let session = host.browser_open(&tight_ctx, None).unwrap();
+    let err = host
+        .browser_navigate(
+            &tight_ctx,
+            &session,
+            BrowserNavigateRequest {
+                url: format!("{origin}/r1"),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, prsocial_contracts::RuntimeError::Transport { ref code, .. } if code == "too-many-redirects"),
+        "unexpected error: {err:?}"
+    );
+    host.browser_close(&tight_ctx, &session).unwrap();
+}

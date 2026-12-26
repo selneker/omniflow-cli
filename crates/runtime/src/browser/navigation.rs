@@ -119,6 +119,7 @@ impl NavigationTracker {
         before: u64,
         ctx: &ExecContext,
         budget: Duration,
+        max_redirects: u8,
     ) -> Result<(), RuntimeError> {
         let local_deadline = Instant::now() + budget;
         loop {
@@ -126,14 +127,22 @@ impl NavigationTracker {
             {
                 let state = lock_state(&self.state);
                 if let Some(record) = &state.current {
-                    if record.sequence > before && record.terminal {
-                        if record.failed {
+                    if record.sequence > before {
+                        if record.redirects > u32::from(max_redirects) {
                             return Err(RuntimeError::transport(
-                                "browser-navigate",
-                                "navigation failed",
+                                "too-many-redirects",
+                                "too many browser redirects",
                             ));
                         }
-                        return Ok(());
+                        if record.terminal {
+                            if record.failed {
+                                return Err(RuntimeError::transport(
+                                    "browser-navigate",
+                                    "navigation failed",
+                                ));
+                            }
+                            return Ok(());
+                        }
                     }
                 }
             }

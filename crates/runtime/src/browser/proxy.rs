@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -389,7 +389,11 @@ fn handle_client(client: TcpStream, policy: NetworkPolicy, state: &ProxyState) -
 
     let mut upstream_writer = upstream;
     upstream_writer.write_all(out.as_bytes())?;
-    relay(reader, upstream_writer)
+    if upgrade {
+        relay(reader, upstream_writer)
+    } else {
+        relay_http_response(reader, upstream_writer, &policy, state.limits)
+    }
 }
 
 fn handle_connect(
@@ -422,6 +426,100 @@ fn handle_connect(
         writer.flush()?;
     }
     relay(reader, upstream)
+}
+
+fn relay_http_response(
+    reader: BufReader<TcpStream>,
+    upstream: TcpStream,
+    policy: &NetworkPolicy,
+    limits: ProxyLimits,
+) -> io::Result<()> {
+    let mut client_writer = reader.get_ref().try_clone()?;
+    let upstream_read = upstream.try_clone()?;
+    let mut upstream_reader = BufReader::new(upstream_read);
+    let forward = thread::spawn(move || {
+        let mut client_reader = reader;
+        let mut upstream_writer = upstream;
+        let _ = io::copy(&mut client_reader, &mut upstream_writer);
+        let _ = upstream_writer.shutdown(Shutdown::Both);
+        let _ = client_reader.get_ref().shutdown(Shutdown::Both);
+    });
+    let result = forward_http_response(&mut upstream_reader, &mut client_writer, policy, limits);
+    let _ = upstream_reader.get_ref().shutdown(Shutdown::Both);
+    let _ = client_writer.shutdown(Shutdown::Both);
+    let _ = forward.join();
+    result
+}
+
+fn forward_http_response(
+    upstream: &mut BufReader<TcpStream>,
+    client: &mut TcpStream,
+    policy: &NetworkPolicy,
+    limits: ProxyLimits,
+) -> io::Result<()> {
+    let mut header_bytes = 0usize;
+    let status_line = read_line_limited(
+        upstream,
+        limits.max_line_bytes,
+        limits.max_header_bytes,
+        &mut header_bytes,
+    )?
+    .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "missing response status"))?;
+    let mut header_lines = vec![status_line];
+    let mut content_length: Option<u64> = None;
+    loop {
+        let Some(line) = read_line_limited(
+            upstream,
+            limits.max_line_bytes,
+            limits.max_header_bytes,
+            &mut header_bytes,
+        )?
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete response headers",
+            ));
+        };
+        if line.is_empty() {
+            header_lines.push(line);
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse::<u64>().ok();
+            }
+        }
+        header_lines.push(line);
+    }
+    let max_bytes = policy.max_response_bytes;
+    if content_length.is_some_and(|length| length > max_bytes) {
+        client.write_all(
+            b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        )?;
+        client.flush()?;
+        return Ok(());
+    }
+    for line in header_lines {
+        client.write_all(line.as_bytes())?;
+        client.write_all(b"\r\n")?;
+    }
+    client.flush()?;
+    let mut forwarded = 0u64;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let read = upstream.read(&mut buf)?;
+        if read == 0 {
+            return Ok(());
+        }
+        if forwarded.saturating_add(read as u64) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "response exceeds max_response_bytes",
+            ));
+        }
+        client.write_all(&buf[..read])?;
+        forwarded = forwarded.saturating_add(read as u64);
+    }
 }
 
 fn relay(reader: BufReader<TcpStream>, upstream: TcpStream) -> io::Result<()> {
@@ -883,5 +981,42 @@ mod tests {
         assert_eq!(proxy.state.workers.len(), 0);
         assert_eq!(proxy.state.sockets.len(), 0);
         let _ = server.join();
+    }
+
+    #[test]
+    fn plain_http_response_size_limits_bound_content_length_and_streams() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            for body in ["12345", "123456", "12345"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let headers = if body == "123456" {
+                    "Content-Length: 6\r\nConnection: close\r\n".to_owned()
+                } else {
+                    "Connection: close\r\n".to_owned()
+                };
+                let response = format!("HTTP/1.1 200 OK\r\n{headers}\r\n{body}");
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let mut policy = policy("127.0.0.1", &[port], &[NetworkScheme::Http], true);
+        policy.max_response_bytes = 5;
+        let proxy = PolicyProxy::start_with_limits(policy, test_limits(4)).unwrap();
+        let request = format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let ok = send_raw(&proxy, &request);
+        assert!(ok.starts_with("HTTP/1.1 200"));
+        assert!(ok.ends_with("12345"));
+        let over_header = send_raw(&proxy, &request);
+        assert!(over_header.starts_with("HTTP/1.1 502"), "{over_header}");
+        let streamed = send_raw(&proxy, &request);
+        assert!(streamed.starts_with("HTTP/1.1 200"));
+        assert!(
+            streamed.len() < 100,
+            "streamed response too large: {streamed}"
+        );
+        assert!(!streamed.contains("123456"));
+        server.join().unwrap();
     }
 }
