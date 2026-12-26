@@ -69,6 +69,7 @@ pub struct Worker<'a> {
     secrets: &'a dyn SecretProvider,
     _lock: WorkerLock,
     recovered: usize,
+    #[cfg(test)]
     pre_finalize_hook: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
@@ -90,6 +91,7 @@ impl<'a> Worker<'a> {
             secrets,
             _lock: lock,
             recovered,
+            #[cfg(test)]
             pre_finalize_hook: None,
         })
     }
@@ -98,10 +100,8 @@ impl<'a> Worker<'a> {
         self.recovered
     }
 
-    /// Test seam invoked immediately before finalization is committed, after
-    /// every cancellation pre-check has passed.
-    #[doc(hidden)]
-    pub fn set_pre_finalize_hook(&mut self, hook: impl Fn() + Send + Sync + 'static) {
+    #[cfg(test)]
+    fn set_pre_finalize_hook(&mut self, hook: impl Fn() + Send + Sync + 'static) {
         self.pre_finalize_hook = Some(Box::new(hook));
     }
 
@@ -598,6 +598,7 @@ impl<'a> Worker<'a> {
         error: Option<&str>,
         fence_error: &str,
     ) -> CoreResult<AttemptOutcome> {
+        #[cfg(test)]
         if let Some(hook) = &self.pre_finalize_hook {
             hook();
         }
@@ -662,5 +663,185 @@ pub struct QueueManager;
 impl QueueManager {
     pub fn enqueue(core: &mut Core, request: crate::model::EnqueueTask) -> CoreResult<EnqueueOutcome> {
         core.enqueue_task(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use prsocial_contracts::{
+        ArtifactRef, BrowserNavigateRequest, BrowserNavigation, BrowserSession, ExecContext,
+        ExtractRequest, ExtractResponse, HttpRequest, HttpResponse, Runtime, RuntimeError,
+        SessionSnapshot,
+    };
+    use serde_json::json;
+
+    use super::*;
+    use crate::config::CoreConfig;
+    use crate::model::EnqueueTask;
+    use crate::template::MapSecretProvider;
+
+    struct CancelRaceRuntime {
+        fail_http: bool,
+    }
+
+    impl Runtime for CancelRaceRuntime {
+        fn http(
+            &self,
+            ctx: &ExecContext,
+            _request: HttpRequest,
+        ) -> Result<HttpResponse, RuntimeError> {
+            ctx.check()?;
+            if self.fail_http {
+                Err(RuntimeError::transport("reset", "connection reset"))
+            } else {
+                Ok(HttpResponse {
+                    status: 200,
+                    final_url: "https://example.com/".to_owned(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                })
+            }
+        }
+
+        fn extract(
+            &self,
+            _ctx: &ExecContext,
+            _request: ExtractRequest,
+        ) -> Result<ExtractResponse, RuntimeError> {
+            Err(RuntimeError::Unsupported)
+        }
+
+        fn browser_open(
+            &self,
+            _ctx: &ExecContext,
+            _snapshot: Option<SessionSnapshot>,
+        ) -> Result<BrowserSession, RuntimeError> {
+            Err(RuntimeError::Unsupported)
+        }
+
+        fn browser_navigate(
+            &self,
+            _ctx: &ExecContext,
+            _session: &BrowserSession,
+            _request: BrowserNavigateRequest,
+        ) -> Result<BrowserNavigation, RuntimeError> {
+            Err(RuntimeError::Unsupported)
+        }
+
+        fn browser_screenshot(
+            &self,
+            _ctx: &ExecContext,
+            _session: &BrowserSession,
+        ) -> Result<ArtifactRef, RuntimeError> {
+            Err(RuntimeError::Unsupported)
+        }
+
+        fn browser_snapshot(
+            &self,
+            _ctx: &ExecContext,
+            _session: &BrowserSession,
+        ) -> Result<SessionSnapshot, RuntimeError> {
+            Err(RuntimeError::Unsupported)
+        }
+
+        fn browser_close(
+            &self,
+            _ctx: &ExecContext,
+            _session: &BrowserSession,
+        ) -> Result<(), RuntimeError> {
+            Err(RuntimeError::Unsupported)
+        }
+    }
+
+    fn add_http_get_workflow(core: &mut Core) {
+        let definition: WorkflowDefinition = serde_json::from_value(json!({
+            "name": "wf",
+            "steps": [{"id": "get", "type": "http", "method": "get", "url": "https://example.com/"}]
+        }))
+        .unwrap();
+        core.add_workflow(definition).unwrap();
+    }
+
+    fn cancel_before_finalize(
+        max_attempts: Option<u32>,
+        fail_http: bool,
+    ) -> (RunSummary, TaskStatus, ExecutionStatus) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = Core::open(dir.path(), CoreConfig::default()).unwrap();
+        add_http_get_workflow(&mut core);
+        let task = core
+            .enqueue_task(EnqueueTask {
+                workflow_name: "wf".to_owned(),
+                version: None,
+                input: json!({}),
+                scheduled_at_ms: None,
+                max_attempts,
+                timeout_ms: None,
+                account: None,
+                persist_session: false,
+                idempotency_key: None,
+            })
+            .unwrap()
+            .task;
+        let runtime = CancelRaceRuntime { fail_http };
+        let secrets = MapSecretProvider::new();
+        let state_dir = dir.path().to_path_buf();
+        let task_id = task.id.clone();
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_fired_in_hook = hook_fired.clone();
+        let summary = {
+            let mut worker = Worker::new(&mut core, &runtime, &secrets).unwrap();
+            worker.set_pre_finalize_hook(move || {
+                let mut cancel_core = Core::open(&state_dir, CoreConfig::default()).unwrap();
+                let cancelled = cancel_core.request_cancel(&task_id).unwrap();
+                assert_eq!(cancelled.status, TaskStatus::Running);
+                assert!(cancelled.cancel_requested);
+                hook_fired_in_hook.store(true, Ordering::SeqCst);
+            });
+            worker.run_due(None).unwrap()
+        };
+        assert!(
+            hook_fired.load(Ordering::SeqCst),
+            "pre-finalize hook did not run"
+        );
+        let task = core.get_task(&task.id).unwrap();
+        let executions = core.list_task_executions(&task.id).unwrap();
+        assert_eq!(executions.len(), 1);
+        assert_eq!(executions[0].status, ExecutionStatus::Cancelled);
+        assert_eq!(executions[0].error.as_deref(), Some("cancelled"));
+        let logs = core.list_execution_logs(10).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].status, ExecutionStatus::Cancelled);
+        (summary, task.status, executions[0].status)
+    }
+
+    #[test]
+    fn worker_reports_cancelled_when_cancellation_lands_before_success_finalization() {
+        let (summary, task_status, execution_status) = cancel_before_finalize(None, false);
+        assert_eq!(task_status, TaskStatus::Cancelled);
+        assert_eq!(execution_status, ExecutionStatus::Cancelled);
+        assert_eq!(summary.claimed, 1);
+        assert_eq!(summary.cancelled, 1);
+        assert_eq!(summary.succeeded, 0);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.requeued, 0);
+    }
+
+    #[test]
+    fn worker_reports_cancelled_when_cancellation_lands_before_failure_or_requeue_finalization() {
+        for max_attempts in [Some(2), Some(1)] {
+            let (summary, task_status, execution_status) =
+                cancel_before_finalize(max_attempts, true);
+            assert_eq!(task_status, TaskStatus::Cancelled);
+            assert_eq!(execution_status, ExecutionStatus::Cancelled);
+            assert_eq!(summary.claimed, 1);
+            assert_eq!(summary.cancelled, 1);
+            assert_eq!(summary.succeeded, 0);
+            assert_eq!(summary.failed, 0);
+            assert_eq!(summary.requeued, 0);
+        }
     }
 }
