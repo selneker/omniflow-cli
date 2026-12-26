@@ -431,32 +431,12 @@ impl BrowserHandle {
         let timeout = action_timeout(ctx)?;
         self.tab.set_default_timeout(timeout);
         let tab = Arc::clone(&self.tab);
-        let cookies = self.run_cdp(ctx, move || {
+        let mut cookies = self.run_cdp(ctx, move || {
             tab.get_cookies()
                 .map_err(|_| RuntimeError::protocol("browser-session", "cookie snapshot failed"))
         })?;
-        ctx.check()?;
-        let mut writer = LimitedWriter {
-            bytes: Vec::new(),
-            limit: MAX_SESSION_SNAPSHOT_BYTES,
-            exceeded: false,
-            ctx: ctx.clone(),
-            stop: None,
-        };
-        if serde_json::to_writer(&mut writer, &cookies).is_err() {
-            if let Some(stop) = writer.stop {
-                return Err(stop);
-            }
-            if writer.exceeded {
-                return Err(RuntimeError::TooLarge);
-            }
-            return Err(RuntimeError::internal(
-                "browser-session",
-                "cookie serialization failed",
-            ));
-        }
-        ctx.check()?;
-        SessionSnapshot::from_bytes(writer.bytes)
+        retain_live_cookies(&mut cookies);
+        snapshot_from_cookies(&cookies, ctx)
     }
 
     pub(crate) fn close(&mut self, ctx: &ExecContext) -> Result<(), RuntimeError> {
@@ -483,14 +463,18 @@ fn import_cookies_to_tab(tab: &Tab, snapshot: &SessionSnapshot) -> Result<(), Ru
     if snapshot.as_bytes().is_empty() {
         return Ok(());
     }
-    let cookies: Vec<Network::Cookie> = serde_json::from_slice(snapshot.as_bytes())
+    let mut cookies: Vec<Network::Cookie> = serde_json::from_slice(snapshot.as_bytes())
         .map_err(|_| RuntimeError::protocol("browser-session", "invalid browser snapshot"))?;
-    let params: Vec<Network::CookieParam> = cookies
-        .into_iter()
-        .map(|cookie| Network::CookieParam {
+    retain_live_cookies(&mut cookies);
+    let mut params = Vec::with_capacity(cookies.len());
+    for cookie in cookies {
+        let url = cookie_url(&cookie).ok_or_else(|| {
+            RuntimeError::protocol("browser-session", "invalid cookie domain in snapshot")
+        })?;
+        params.push(Network::CookieParam {
             name: cookie.name,
             value: cookie.value,
-            url: None,
+            url: Some(url),
             domain: Some(cookie.domain),
             path: Some(cookie.path),
             secure: Some(cookie.secure),
@@ -506,11 +490,72 @@ fn import_cookies_to_tab(tab: &Tab, snapshot: &SessionSnapshot) -> Result<(), Ru
             source_scheme: Some(cookie.source_scheme),
             source_port: Some(cookie.source_port),
             partition_key: cookie.partition_key,
-        })
-        .collect();
-    tab.set_cookies(params)
-        .map_err(|_| RuntimeError::protocol("browser-session", "could not import cookies"))?;
+        });
+    }
+    if !params.is_empty() {
+        tab.call_method(Network::SetCookies { cookies: params })
+            .map_err(|_| RuntimeError::protocol("browser-session", "could not import cookies"))?;
+    }
     Ok(())
+}
+
+fn cookie_url(cookie: &Network::Cookie) -> Option<String> {
+    let host = cookie.domain.trim_start_matches('.').trim_end_matches('.');
+    if host.is_empty()
+        || host.contains('/')
+        || host.contains('\0')
+        || host.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let scheme = if cookie.secure { "https" } else { "http" };
+    let path = if cookie.path.starts_with('/') {
+        cookie.path.as_str()
+    } else {
+        "/"
+    };
+    Some(format!("{scheme}://{host}{path}"))
+}
+
+fn retain_live_cookies(cookies: &mut Vec<Network::Cookie>) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0);
+    cookies.retain(|cookie| cookie.session || cookie.expires <= 0.0 || cookie.expires > now);
+}
+
+fn snapshot_from_cookies(
+    cookies: &[Network::Cookie],
+    ctx: &ExecContext,
+) -> Result<SessionSnapshot, RuntimeError> {
+    ctx.check()?;
+    let mut writer = LimitedWriter {
+        bytes: Vec::new(),
+        limit: MAX_SESSION_SNAPSHOT_BYTES,
+        exceeded: false,
+        ctx: ctx.clone(),
+        stop: None,
+    };
+    if serde_json::to_writer(&mut writer, cookies).is_err() {
+        if let Some(stop) = writer.stop {
+            return Err(stop);
+        }
+        if writer.exceeded {
+            return Err(RuntimeError::TooLarge);
+        }
+        return Err(RuntimeError::internal(
+            "browser-session",
+            "cookie serialization failed",
+        ));
+    }
+    ctx.check()?;
+    SessionSnapshot::from_bytes(writer.bytes)
 }
 
 struct LimitedWriter {
@@ -1130,5 +1175,42 @@ mod cancellation_unit_tests {
         };
         assert!(serde_json::to_writer(&mut writer, &"ok").is_err());
         assert_eq!(writer.stop, Some(RuntimeError::DeadlineExceeded));
+    }
+    #[test]
+    fn snapshot_from_cookies_enforces_size_limit() {
+        use super::{retain_live_cookies, snapshot_from_cookies};
+        use headless_chrome::protocol::cdp::Network;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(
+            dir.path(),
+            Instant::now() + Duration::from_secs(5),
+            CancelSignal::never(),
+            RuntimeLimits::default(),
+        );
+        let cookie = Network::Cookie {
+            name: "big".to_owned(),
+            value: "x".repeat(2 * 1024 * 1024),
+            domain: "localhost".to_owned(),
+            path: "/".to_owned(),
+            expires: -1.0,
+            size: 0,
+            http_only: false,
+            secure: false,
+            session: true,
+            same_site: None,
+            priority: Network::CookiePriority::Medium,
+            same_party: false,
+            source_scheme: Network::CookieSourceScheme::NonSecure,
+            source_port: 80,
+            partition_key: None,
+            partition_key_opaque: None,
+        };
+        let mut cookies = vec![cookie.clone(), cookie];
+        retain_live_cookies(&mut cookies);
+        assert_eq!(cookies.len(), 2);
+        assert_eq!(
+            snapshot_from_cookies(&cookies, &ctx).unwrap_err(),
+            RuntimeError::TooLarge
+        );
     }
 }
