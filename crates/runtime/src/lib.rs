@@ -15,7 +15,6 @@ mod session;
 pub use config::RuntimeConfig;
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
@@ -30,12 +29,12 @@ use prsocial_contracts::{
 
 use crate::browser::BrowserHandle;
 use crate::http::HttpClient;
-use crate::platform::Platform;
+use crate::platform::{BROWSER_PROBE_TIMEOUT, BrowserProbe, Platform};
 
 pub struct RuntimeHost {
     platform: Platform,
     http: HttpClient,
-    browser_binary: Option<PathBuf>,
+    browser_probe: Option<BrowserProbe>,
     browser_allow_no_sandbox: bool,
     browser_enforcement_verified: bool,
     sessions: Mutex<HashMap<String, Arc<Mutex<BrowserHandle>>>>,
@@ -65,11 +64,12 @@ impl RuntimeHost {
         }
         let platform = Platform::detect()?;
         let http = HttpClient::new(config.extra_ca_bundle.as_deref())?;
-        let browser_binary = platform::discover_browser(config.browser_path.as_deref());
+        let browser_probe = platform::discover_browser(config.browser_path.as_deref())
+            .and_then(|path| platform::probe_browser(&path, BROWSER_PROBE_TIMEOUT));
         Ok(Self {
             platform,
             http,
-            browser_binary,
+            browser_probe,
             browser_allow_no_sandbox: config.browser_allow_no_sandbox,
             browser_enforcement_verified,
             sessions: Mutex::new(HashMap::new()),
@@ -112,7 +112,7 @@ impl RuntimeApi for RuntimeHost {
     }
 
     fn browser_capabilities(&self) -> BrowserCapabilities {
-        if self.browser_binary.is_none() || !self.browser_enforcement_verified {
+        if self.browser_probe.is_none() || !self.browser_enforcement_verified {
             return BrowserCapabilities::default();
         }
         BrowserCapabilities {
@@ -145,11 +145,11 @@ impl RuntimeApi for RuntimeHost {
         snapshot: Option<SessionSnapshot>,
     ) -> Result<BrowserSession, RuntimeError> {
         ctx.check()?;
-        let Some(binary) = self.browser_binary.as_deref() else {
+        let Some(probe) = self.browser_probe.as_ref() else {
             return Err(RuntimeError::Unsupported);
         };
         let handle = BrowserHandle::open(
-            binary,
+            &probe.path,
             ctx,
             snapshot.as_ref(),
             self.browser_allow_no_sandbox,

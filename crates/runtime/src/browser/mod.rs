@@ -109,7 +109,7 @@ impl BrowserHandle {
                 "browser network-policy enforcement is not verified; launch refused",
             ));
         }
-        if !binary.is_file() {
+        if !crate::platform::is_executable_file(binary) {
             return Err(RuntimeError::Unsupported);
         }
 
