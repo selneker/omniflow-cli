@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::thread;
+use std::time::{Duration, Instant};
 
 use prsocial_contracts::NetworkPolicy;
 use ureq::Error;
@@ -14,6 +14,7 @@ use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::NextTimeout;
 
 use crate::policy;
+use crate::resources::{JoinStatus, RuntimeResources, WorkerCategory};
 
 /// Resolver that validates every resolved destination against the active policy
 /// and returns only validated addresses. ureq's default connector connects to
@@ -21,15 +22,20 @@ use crate::policy;
 pub(crate) struct ValidatingResolver {
     policy: NetworkPolicy,
     denied: Arc<AtomicBool>,
+    resources: Arc<RuntimeResources>,
 }
 
 impl ValidatingResolver {
-    pub(crate) fn new(policy: NetworkPolicy) -> (Self, Arc<AtomicBool>) {
+    pub(crate) fn new(
+        policy: NetworkPolicy,
+        resources: Arc<RuntimeResources>,
+    ) -> (Self, Arc<AtomicBool>) {
         let denied = Arc::new(AtomicBool::new(false));
         (
             Self {
                 policy,
                 denied: Arc::clone(&denied),
+                resources,
             },
             denied,
         )
@@ -76,7 +82,7 @@ impl Resolver for ValidatingResolver {
         let raw_addrs = if use_sync {
             self.resolve_host(&target.host, target.port)?
         } else {
-            resolve_with_timeout(target.host.clone(), target.port, timeout)?
+            resolve_with_timeout(&self.resources, target.host.clone(), target.port, timeout)?
         };
 
         let mut result = self.empty();
@@ -105,21 +111,40 @@ impl Resolver for ValidatingResolver {
 }
 
 fn resolve_with_timeout(
+    resources: &Arc<RuntimeResources>,
     host: String,
     port: u16,
     timeout: NextTimeout,
 ) -> Result<Vec<SocketAddr>, Error> {
+    let wait = *timeout.after;
+    let deadline = Instant::now() + wait;
     let (tx, rx) = mpsc::sync_channel(1);
-    thread::spawn(move || {
-        let result: Result<Vec<SocketAddr>, Error> = (host.as_str(), port)
-            .to_socket_addrs()
-            .map(|iter| iter.collect())
-            .map_err(Error::Io);
-        let _ = tx.send(result);
-    });
-    match rx.recv_timeout(*timeout.after) {
-        Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::Timeout(timeout.reason)),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::ConnectionFailed),
+    let worker = resources
+        .spawn_worker(WorkerCategory::Dns, None, Some(deadline), move |_token| {
+            let result: Result<Vec<SocketAddr>, Error> = (host.as_str(), port)
+                .to_socket_addrs()
+                .map(|iter| iter.collect())
+                .map_err(Error::Io);
+            let _ = tx.send(result);
+        })
+        .map_err(|_| Error::Io(io::Error::other("DNS worker admission refused")))?;
+    match rx.recv_timeout(wait) {
+        Ok(result) => {
+            if worker.join_until(Instant::now() + Duration::from_secs(1)) != JoinStatus::Joined {
+                worker.mark_blocked();
+            }
+            result
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            worker.cancel();
+            worker.mark_blocked();
+            Err(Error::Timeout(timeout.reason))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            if worker.join_until(Instant::now() + Duration::from_secs(1)) != JoinStatus::Joined {
+                worker.mark_blocked();
+            }
+            Err(Error::ConnectionFailed)
+        }
     }
 }

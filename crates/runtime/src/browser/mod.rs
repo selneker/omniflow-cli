@@ -33,6 +33,10 @@ use tempfile::TempDir;
 
 use self::navigation::NavigationTracker;
 use self::proxy::{PolicyProxy, ProxyObserver};
+use crate::limits::WORKER_SHUTDOWN_GRACE;
+use crate::resources::{
+    JoinStatus, RuntimeResources, SessionGeneration, SessionPermit, WorkerCategory, WorkerLease,
+};
 
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
 const BROWSER_ACTION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -93,6 +97,8 @@ pub(crate) struct BrowserHandle {
     policy: NetworkPolicy,
     navigation: Arc<NavigationTracker>,
     terminal: bool,
+    resources: Arc<RuntimeResources>,
+    session: SessionGeneration,
 }
 
 impl BrowserHandle {
@@ -102,6 +108,7 @@ impl BrowserHandle {
         snapshot: Option<&SessionSnapshot>,
         allow_no_sandbox: bool,
         enforcement_verified: bool,
+        permit: SessionPermit,
     ) -> Result<Self, RuntimeError> {
         Self::open_inner(
             binary,
@@ -110,6 +117,7 @@ impl BrowserHandle {
             allow_no_sandbox,
             enforcement_verified,
             None,
+            permit,
         )
     }
 
@@ -122,6 +130,8 @@ impl BrowserHandle {
         enforcement_verified: bool,
         observer: Arc<ProxyObserver>,
     ) -> Result<Self, RuntimeError> {
+        let resources = RuntimeResources::isolated();
+        let permit = SessionPermit::acquire(&resources)?;
         Self::open_inner(
             binary,
             ctx,
@@ -129,6 +139,7 @@ impl BrowserHandle {
             allow_no_sandbox,
             enforcement_verified,
             Some(observer),
+            permit,
         )
     }
 
@@ -139,6 +150,7 @@ impl BrowserHandle {
         allow_no_sandbox: bool,
         enforcement_verified: bool,
         observer: Option<Arc<ProxyObserver>>,
+        permit: SessionPermit,
     ) -> Result<Self, RuntimeError> {
         ctx.check()?;
         ctx.network.validate()?;
@@ -152,11 +164,17 @@ impl BrowserHandle {
             return Err(RuntimeError::Unsupported);
         }
 
-        let proxy = PolicyProxy::start_inner(
+        let mut proxy = PolicyProxy::start_inner(
             ctx.network.clone(),
             crate::browser::proxy::ProxyLimits::default(),
             observer,
+            permit,
         )?;
+        let resources = Arc::clone(proxy.resources());
+        let session = proxy.session();
+        let browser_lease = proxy.take_browser_lease().ok_or_else(|| {
+            RuntimeError::internal("browser", "browser worker reservation is missing")
+        })?;
         let profile = tempfile::Builder::new()
             .prefix("prsocial-chrome-")
             .tempdir()
@@ -234,15 +252,24 @@ impl BrowserHandle {
         };
 
         ctx.check()?;
-        let (browser, tab, navigation) = match run_bounded(&process_control, ctx, move || {
-            let browser = Browser::connect_with_timeout(ws_url, BROWSER_IDLE_TIMEOUT)
-                .map_err(|_| RuntimeError::protocol("browser", "could not connect to browser"))?;
-            let tab = browser
-                .new_tab()
-                .map_err(|_| RuntimeError::protocol("browser", "could not create browser tab"))?;
-            let navigation = NavigationTracker::attach(&tab)?;
-            Ok((browser, tab, navigation))
-        }) {
+        let (browser, tab, navigation) = match run_bounded(
+            &resources,
+            session,
+            Some(browser_lease),
+            &process_control,
+            ctx,
+            move || {
+                let browser =
+                    Browser::connect_with_timeout(ws_url, BROWSER_IDLE_TIMEOUT).map_err(|_| {
+                        RuntimeError::protocol("browser", "could not connect to browser")
+                    })?;
+                let tab = browser.new_tab().map_err(|_| {
+                    RuntimeError::protocol("browser", "could not create browser tab")
+                })?;
+                let navigation = NavigationTracker::attach(&tab)?;
+                Ok((browser, tab, navigation))
+            },
+        ) {
             BoundedOutcome::Finished(result) => finish_guarded(ctx, result)?,
             BoundedOutcome::Aborted(error) => return Err(error),
         };
@@ -255,6 +282,8 @@ impl BrowserHandle {
             policy: ctx.network.clone(),
             navigation,
             terminal: false,
+            resources,
+            session,
         };
         if let Some(snapshot) = snapshot {
             let snapshot = snapshot.clone();
@@ -277,7 +306,7 @@ impl BrowserHandle {
             ));
         }
         let process = self.process.control();
-        match run_bounded(&process, ctx, action) {
+        match run_bounded(&self.resources, self.session, None, &process, ctx, action) {
             BoundedOutcome::Finished(result) => finish_guarded(ctx, result),
             BoundedOutcome::Aborted(error) => {
                 self.terminal = true;
@@ -498,11 +527,20 @@ impl BrowserHandle {
 
     pub(crate) fn close(&mut self, ctx: &ExecContext) -> Result<(), RuntimeError> {
         let check = ctx.check();
+        let deadline = Instant::now() + ctx.limits.shutdown_grace.max(WORKER_SHUTDOWN_GRACE);
+        self.shutdown_until(deadline);
+        check
+    }
+
+    pub(crate) fn shutdown_until(&mut self, deadline: Instant) {
         self.terminal = true;
         let _ = self.process.terminate();
         drop(self.browser.take());
-        self.proxy.shutdown();
-        check
+        self.proxy.shutdown_until(deadline);
+        self.resources.cancel_session_workers(Some(self.session));
+        let _ = self
+            .resources
+            .join_session_until(Some(self.session), deadline);
     }
 
     fn ensure_policy(&self, ctx: &ExecContext) -> Result<(), RuntimeError> {
@@ -644,10 +682,7 @@ impl Write for LimitedWriter {
 
 impl Drop for BrowserHandle {
     fn drop(&mut self) {
-        self.terminal = true;
-        let _ = self.process.terminate();
-        drop(self.browser.take());
-        self.proxy.shutdown();
+        self.shutdown_until(Instant::now() + WORKER_SHUTDOWN_GRACE);
     }
 }
 
@@ -781,24 +816,47 @@ enum BoundedOutcome<T> {
     Aborted(RuntimeError),
 }
 
-fn run_bounded<T, F>(process: &ProcessControl, ctx: &ExecContext, action: F) -> BoundedOutcome<T>
+fn run_bounded<T, F>(
+    resources: &Arc<RuntimeResources>,
+    session: SessionGeneration,
+    lease: Option<WorkerLease>,
+    process: &ProcessControl,
+    ctx: &ExecContext,
+    action: F,
+) -> BoundedOutcome<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, RuntimeError> + Send + 'static,
 {
     let (tx, rx) = mpsc::sync_channel(1);
-    let worker = thread::spawn(move || {
-        let result = action();
-        let _ = tx.send(result);
-    });
+    let deadline = ctx.deadline;
+    let spawned = match lease {
+        Some(lease) => resources.spawn_worker_with_lease(lease, move |_token| {
+            let result = action();
+            let _ = tx.send(result);
+        }),
+        None => resources.spawn_worker(
+            WorkerCategory::Browser,
+            Some(session),
+            Some(deadline),
+            move |_token| {
+                let result = action();
+                let _ = tx.send(result);
+            },
+        ),
+    };
+    let worker = match spawned {
+        Ok(worker) => worker,
+        Err(error) => return BoundedOutcome::Aborted(error),
+    };
     loop {
         match rx.try_recv() {
             Ok(result) => {
-                let _ = worker.join();
+                finish_worker(&worker);
                 return BoundedOutcome::Finished(result);
             }
             Err(TryRecvError::Disconnected) => {
-                let _ = worker.join();
+                finish_worker(&worker);
                 return BoundedOutcome::Finished(Err(RuntimeError::protocol(
                     "browser",
                     "browser operation worker stopped",
@@ -812,14 +870,19 @@ where
                 Err(stop) => stop,
                 Ok(()) => RuntimeError::DeadlineExceeded,
             };
-            if worker.is_finished() {
-                let _ = worker.join();
-            } else {
-                drop(worker);
+            worker.cancel();
+            if worker.try_join() == JoinStatus::NotFinished {
+                worker.mark_blocked();
             }
             return BoundedOutcome::Aborted(error);
         }
         thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn finish_worker(worker: &crate::resources::WorkerHandle) {
+    if worker.join_until(Instant::now() + WORKER_SHUTDOWN_GRACE) != JoinStatus::Joined {
+        worker.mark_blocked();
     }
 }
 

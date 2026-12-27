@@ -4,12 +4,16 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use prsocial_contracts::{NetworkPolicy, RuntimeError};
 
+use crate::limits::WORKER_SHUTDOWN_GRACE;
 use crate::policy;
+use crate::resources::{
+    JoinStatus, RuntimeResources, SessionGeneration, SessionPermit, WorkerCategory, WorkerHandle,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct ProxyLimits {
@@ -77,8 +81,10 @@ struct ProxyState {
     active_clients: AtomicUsize,
     rejected: AtomicUsize,
     sockets: Arc<SocketRegistry>,
-    workers: WorkerRegistry,
+    workers: ProxyWorkers,
     observer: Option<Arc<ProxyObserver>>,
+    resources: Arc<RuntimeResources>,
+    session: SessionGeneration,
 }
 
 impl ProxyState {
@@ -94,13 +100,19 @@ impl ProxyState {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return true,
+                Ok(_) => break,
                 Err(actual) => current = actual,
             }
         }
+        if !self.resources.try_acquire_proxy_connection() {
+            self.active_clients.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
     }
 
     fn release_client(&self) {
+        self.resources.release_proxy_connection();
         self.active_clients.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -166,45 +178,36 @@ impl Drop for SocketGuard {
     }
 }
 
-struct WorkerRegistry {
-    handles: Mutex<Vec<JoinHandle<()>>>,
+struct ProxyWorkers {
+    handles: Mutex<Vec<WorkerHandle>>,
 }
 
-impl WorkerRegistry {
+impl ProxyWorkers {
     fn new() -> Self {
         Self {
             handles: Mutex::new(Vec::new()),
         }
     }
 
-    fn push(&self, handle: JoinHandle<()>) {
+    fn push(&self, handle: WorkerHandle) {
         lock_unpoisoned(&self.handles).push(handle);
     }
 
     fn reap_finished(&self) {
-        let finished = {
-            let mut handles = lock_unpoisoned(&self.handles);
-            let mut finished = Vec::new();
-            let mut index = 0;
-            while index < handles.len() {
-                if handles[index].is_finished() {
-                    finished.push(handles.remove(index));
-                } else {
-                    index += 1;
-                }
+        let handles = std::mem::take(&mut *lock_unpoisoned(&self.handles));
+        let mut unfinished = Vec::new();
+        for handle in handles {
+            if handle.try_join() == JoinStatus::NotFinished {
+                unfinished.push(handle);
             }
-            finished
-        };
-        for handle in finished {
-            let _ = handle.join();
+        }
+        if !unfinished.is_empty() {
+            lock_unpoisoned(&self.handles).extend(unfinished);
         }
     }
 
-    fn join_all(&self) {
-        let handles = std::mem::take(&mut *lock_unpoisoned(&self.handles));
-        for handle in handles {
-            let _ = handle.join();
-        }
+    fn take_all(&self) -> Vec<WorkerHandle> {
+        std::mem::take(&mut *lock_unpoisoned(&self.handles))
     }
 
     #[cfg(test)]
@@ -224,7 +227,8 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct PolicyProxy {
     addr: SocketAddr,
     state: Arc<ProxyState>,
-    accept_join: Option<JoinHandle<()>>,
+    accept_worker: Option<WorkerHandle>,
+    permit: SessionPermit,
     shut_down: bool,
 }
 
@@ -239,14 +243,22 @@ impl PolicyProxy {
         policy: NetworkPolicy,
         limits: ProxyLimits,
     ) -> Result<Self, RuntimeError> {
-        Self::start_inner(policy, limits, None)
+        let resources = RuntimeResources::isolated();
+        let permit = SessionPermit::acquire(&resources)?;
+        Self::start_inner(policy, limits, None, permit)
     }
 
     pub(crate) fn start_inner(
         policy: NetworkPolicy,
         limits: ProxyLimits,
         observer: Option<Arc<ProxyObserver>>,
+        mut permit: SessionPermit,
     ) -> Result<Self, RuntimeError> {
+        let resources = Arc::clone(permit.resources());
+        let session = permit.generation();
+        let accept_lease = permit.take_proxy_lease().ok_or_else(|| {
+            RuntimeError::internal("browser-proxy", "proxy worker reservation is missing")
+        })?;
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .map_err(|_| RuntimeError::internal("browser-proxy", "could not bind local proxy"))?;
         let addr = listener
@@ -261,15 +273,17 @@ impl PolicyProxy {
             active_clients: AtomicUsize::new(0),
             rejected: AtomicUsize::new(0),
             sockets: SocketRegistry::new(),
-            workers: WorkerRegistry::new(),
+            workers: ProxyWorkers::new(),
             observer,
+            resources: Arc::clone(&resources),
+            session,
         });
         let accept_state = Arc::clone(&state);
-        let accept_join = thread::spawn(move || {
-            while !accept_state.stop.load(Ordering::Acquire) {
+        let accept_worker = resources.spawn_worker_with_lease(accept_lease, move |token| {
+            while !accept_state.stop.load(Ordering::Acquire) && !token.is_cancelled() {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if accept_state.stop.load(Ordering::Acquire) {
+                        if accept_state.stop.load(Ordering::Acquire) || token.is_cancelled() {
                             let _ = stream.shutdown(Shutdown::Both);
                             break;
                         }
@@ -283,11 +297,23 @@ impl PolicyProxy {
                         };
                         let worker_state = Arc::clone(&accept_state);
                         let worker_policy = policy.clone();
-                        let handle = thread::spawn(move || {
-                            let _guard = guard;
-                            let _ = handle_client(stream, worker_policy, &worker_state);
-                        });
-                        accept_state.workers.push(handle);
+                        let worker_resources = Arc::clone(&accept_state.resources);
+                        let worker_session = accept_state.session;
+                        if worker_resources
+                            .spawn_worker(
+                                WorkerCategory::ProxyClient,
+                                Some(worker_session),
+                                None,
+                                move |_token| {
+                                    let _guard = guard;
+                                    let _ = handle_client(stream, worker_policy, &worker_state);
+                                },
+                            )
+                            .map(|handle| accept_state.workers.push(handle))
+                            .is_err()
+                        {
+                            accept_state.rejected.fetch_add(1, Ordering::AcqRel);
+                        }
                         accept_state.workers.reap_finished();
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -296,11 +322,12 @@ impl PolicyProxy {
                     Err(_) => break,
                 }
             }
-        });
+        })?;
         Ok(Self {
             addr,
             state,
-            accept_join: Some(accept_join),
+            accept_worker: Some(accept_worker),
+            permit,
             shut_down: false,
         })
     }
@@ -309,19 +336,46 @@ impl PolicyProxy {
         format!("http://{}", self.addr)
     }
 
-    pub(crate) fn shutdown(&mut self) {
+    pub(crate) fn resources(&self) -> &Arc<RuntimeResources> {
+        self.permit.resources()
+    }
+
+    pub(crate) fn session(&self) -> SessionGeneration {
+        self.permit.generation()
+    }
+
+    pub(crate) fn take_browser_lease(&mut self) -> Option<crate::resources::WorkerLease> {
+        self.permit.take_browser_lease()
+    }
+
+    pub(crate) fn shutdown_until(&mut self, deadline: Instant) {
         if self.shut_down {
             return;
         }
         self.shut_down = true;
         self.state.stop.store(true, Ordering::Release);
         self.state.sockets.shutdown_all();
-        if let Some(join) = self.accept_join.take() {
-            let _ = join.join();
+        if let Some(accept) = self.accept_worker.take() {
+            accept.cancel();
+            if accept.join_until(deadline) == JoinStatus::NotFinished {
+                accept.mark_blocked();
+            }
         }
         self.state.sockets.shutdown_all();
-        self.state.workers.join_all();
+        let workers = self.state.workers.take_all();
+        for worker in &workers {
+            worker.cancel();
+        }
+        for worker in workers {
+            if worker.join_until(deadline) == JoinStatus::NotFinished {
+                worker.mark_blocked();
+            }
+        }
         self.state.sockets.shutdown_all();
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        self.shutdown_until(Instant::now() + WORKER_SHUTDOWN_GRACE);
     }
 }
 
@@ -458,9 +512,9 @@ fn handle_client(client: TcpStream, policy: NetworkPolicy, state: &ProxyState) -
     let mut upstream_writer = upstream;
     upstream_writer.write_all(out.as_bytes())?;
     if upgrade {
-        relay(reader, upstream_writer)
+        relay(reader, upstream_writer, state)
     } else {
-        relay_http_response(reader, upstream_writer, &policy, state.limits)
+        relay_http_response(reader, upstream_writer, &policy, state.limits, state)
     }
 }
 
@@ -500,7 +554,7 @@ fn handle_connect(
         writer.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
         writer.flush()?;
     }
-    relay(reader, upstream)
+    relay(reader, upstream, state)
 }
 
 fn relay_http_response(
@@ -508,21 +562,34 @@ fn relay_http_response(
     upstream: TcpStream,
     policy: &NetworkPolicy,
     limits: ProxyLimits,
+    state: &ProxyState,
 ) -> io::Result<()> {
     let mut client_writer = reader.get_ref().try_clone()?;
     let upstream_read = upstream.try_clone()?;
     let mut upstream_reader = BufReader::new(upstream_read);
-    let forward = thread::spawn(move || {
-        let mut client_reader = reader;
-        let mut upstream_writer = upstream;
-        let _ = io::copy(&mut client_reader, &mut upstream_writer);
-        let _ = upstream_writer.shutdown(Shutdown::Both);
-        let _ = client_reader.get_ref().shutdown(Shutdown::Both);
-    });
+    let forward = state
+        .resources
+        .spawn_worker(
+            WorkerCategory::ProxyRelay,
+            Some(state.session),
+            None,
+            move |_token| {
+                let mut client_reader = reader;
+                let mut upstream_writer = upstream;
+                let _ = io::copy(&mut client_reader, &mut upstream_writer);
+                let _ = upstream_writer.shutdown(Shutdown::Both);
+                let _ = client_reader.get_ref().shutdown(Shutdown::Both);
+            },
+        )
+        .map_err(|_| io::Error::other("proxy relay worker admission refused"))?;
+    state.workers.push(forward.clone());
     let result = forward_http_response(&mut upstream_reader, &mut client_writer, policy, limits);
     let _ = upstream_reader.get_ref().shutdown(Shutdown::Both);
     let _ = client_writer.shutdown(Shutdown::Both);
-    let _ = forward.join();
+    if forward.join_until(Instant::now() + WORKER_SHUTDOWN_GRACE) == JoinStatus::NotFinished {
+        forward.mark_blocked();
+    }
+    state.workers.reap_finished();
     result
 }
 
@@ -597,20 +664,32 @@ fn forward_http_response(
     }
 }
 
-fn relay(reader: BufReader<TcpStream>, upstream: TcpStream) -> io::Result<()> {
+fn relay(reader: BufReader<TcpStream>, upstream: TcpStream, state: &ProxyState) -> io::Result<()> {
     let client_writer = reader.get_ref().try_clone()?;
     let mut upstream_reader = upstream.try_clone()?;
     let mut upstream_writer = upstream;
-    let forward = thread::spawn(move || {
-        let mut client_reader = reader;
-        let _ = io::copy(&mut client_reader, &mut upstream_writer);
-        let _ = upstream_writer.shutdown(Shutdown::Both);
-        let _ = client_reader.get_ref().shutdown(Shutdown::Both);
-    });
+    let forward = state
+        .resources
+        .spawn_worker(
+            WorkerCategory::ProxyRelay,
+            Some(state.session),
+            None,
+            move |_token| {
+                let mut client_reader = reader;
+                let _ = io::copy(&mut client_reader, &mut upstream_writer);
+                let _ = upstream_writer.shutdown(Shutdown::Both);
+                let _ = client_reader.get_ref().shutdown(Shutdown::Both);
+            },
+        )
+        .map_err(|_| io::Error::other("proxy relay worker admission refused"))?;
+    state.workers.push(forward.clone());
     let mut client_writer = client_writer;
     let _ = io::copy(&mut upstream_reader, &mut client_writer);
     let _ = client_writer.shutdown(Shutdown::Both);
-    let _ = forward.join();
+    if forward.join_until(Instant::now() + WORKER_SHUTDOWN_GRACE) == JoinStatus::NotFinished {
+        forward.mark_blocked();
+    }
+    state.workers.reap_finished();
     Ok(())
 }
 

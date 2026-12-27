@@ -117,9 +117,10 @@ fn discover_browser_with(
     }
     if let Some(path) =
         env_path_with(env, "PRSOCIAL_BROWSER_PATH").or_else(|| env_path_with(env, "CHROME"))
-        && is_executable_file(&path)
     {
-        return Some(path);
+        if is_executable_file(&path) {
+            return Some(path);
+        }
     }
 
     if is_termux_with(env) {

@@ -7,9 +7,11 @@ mod browser;
 mod config;
 mod html;
 mod http;
+mod limits;
 mod platform;
 mod policy;
 mod resolver;
+mod resources;
 mod session;
 
 pub use config::RuntimeConfig;
@@ -30,7 +32,9 @@ use prsocial_contracts::{
 
 use crate::browser::BrowserHandle;
 use crate::http::HttpClient;
+use crate::limits::WORKER_SHUTDOWN_GRACE;
 use crate::platform::{BROWSER_PROBE_TIMEOUT, BrowserProbe, Platform};
+use crate::resources::{RuntimeResources, SessionPermit};
 
 pub struct RuntimeHost {
     platform: Platform,
@@ -40,6 +44,7 @@ pub struct RuntimeHost {
     browser_enforcement_verified: bool,
     sessions: Mutex<HashMap<String, Arc<Mutex<BrowserHandle>>>>,
     next_token: AtomicU64,
+    resources: Arc<RuntimeResources>,
 }
 
 impl RuntimeHost {
@@ -64,7 +69,9 @@ impl RuntimeHost {
             );
         }
         let platform = Platform::detect()?;
-        let http = HttpClient::new(config.extra_ca_bundle.as_deref())?;
+        let resources = RuntimeResources::new();
+        let http =
+            HttpClient::with_resources(config.extra_ca_bundle.as_deref(), Arc::clone(&resources))?;
         let browser_probe = platform::discover_browser(config.browser_path.as_deref())
             .and_then(|path| platform::probe_browser(&path, BROWSER_PROBE_TIMEOUT));
         Ok(Self {
@@ -75,6 +82,7 @@ impl RuntimeHost {
             browser_enforcement_verified,
             sessions: Mutex::new(HashMap::new()),
             next_token: AtomicU64::new(1),
+            resources,
         })
     }
 
@@ -166,12 +174,14 @@ impl RuntimeApi for RuntimeHost {
         let Some(probe) = self.browser_probe.as_ref() else {
             return Err(RuntimeError::Unsupported);
         };
+        let permit = SessionPermit::acquire(&self.resources)?;
         let handle = BrowserHandle::open(
             &probe.path,
             ctx,
             snapshot.as_ref(),
             self.browser_allow_no_sandbox,
             self.browser_enforcement_verified,
+            permit,
         )?;
         let token = format!(
             "{}-{}",
@@ -261,21 +271,54 @@ impl RuntimeApi for RuntimeHost {
         ctx: &ExecContext,
         session: &BrowserSession,
     ) -> Result<(), RuntimeError> {
-        let cleanup_budget = ctx.limits.shutdown_grace.max(Duration::from_secs(5));
+        let cleanup_budget = ctx.limits.shutdown_grace.max(WORKER_SHUTDOWN_GRACE);
         let handle = {
             let mut sessions = lock_for_cleanup(&self.sessions, cleanup_budget)?;
             sessions.remove(session.token()).ok_or_else(|| {
                 RuntimeError::invalid("browser-session", "unknown browser session")
             })?
         };
-        let lock_target = Arc::clone(&handle);
-        let result = match lock_for_cleanup(&lock_target, cleanup_budget) {
-            Ok(mut handle) => handle.close(ctx),
-            Err(error) => Err(error),
+        match Arc::try_unwrap(handle) {
+            Ok(handle) => {
+                let mut handle = handle
+                    .into_inner()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                handle.close(ctx)
+            }
+            Err(handle) => match lock_for_cleanup(&handle, cleanup_budget) {
+                Ok(mut handle) => handle.close(ctx),
+                Err(error) => Err(error),
+            },
+        }
+    }
+}
+
+impl Drop for RuntimeHost {
+    fn drop(&mut self) {
+        let deadline = Instant::now() + WORKER_SHUTDOWN_GRACE;
+        self.resources.close_admission();
+        self.resources.cancel_host_workers();
+        let sessions = match self.sessions.get_mut() {
+            Ok(sessions) => std::mem::take(sessions),
+            Err(poisoned) => std::mem::take(poisoned.into_inner()),
         };
-        drop(lock_target);
-        drop(handle);
-        result
+        for (_, handle) in sessions {
+            match Arc::try_unwrap(handle) {
+                Ok(handle) => {
+                    let mut handle = handle
+                        .into_inner()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    handle.shutdown_until(deadline);
+                }
+                Err(handle) => {
+                    if let Ok(mut handle) = handle.try_lock() {
+                        handle.shutdown_until(deadline);
+                    }
+                }
+            }
+        }
+        self.resources.cancel_host_workers();
+        let _ = self.resources.join_host_workers_until(deadline);
     }
 }
 
@@ -319,5 +362,50 @@ fn lock_for_cleanup<'a, T>(
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resources::{JoinStatus, WorkerCategory};
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+
+    #[test]
+    fn runtime_host_drop_is_bounded_and_leaves_unfinished_workers_owned() {
+        let host = RuntimeHost::new(RuntimeConfig {
+            browser_path: Some(PathBuf::from("/nonexistent-prsocial-browser")),
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+        let resources = Arc::clone(&host.resources);
+        let governor = Arc::clone(resources.governor());
+        let host_id = resources.host_id();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let worker = resources
+            .spawn_worker(WorkerCategory::Other, None, None, move |_| {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            })
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let started = Instant::now();
+        drop(host);
+        assert!(started.elapsed() < WORKER_SHUTDOWN_GRACE + Duration::from_secs(2));
+        assert!(resources.is_closed());
+        assert!(worker.token().is_cancelled());
+        assert_eq!(governor.host_workers(host_id), 1);
+        assert_eq!(governor.live_workers(), 1);
+        assert_eq!(governor.live_admissions(), 1);
+        assert_eq!(governor.retained_handle_count(), 1);
+        assert!(worker.is_registered());
+        let _ = release_tx.send(());
+        assert_eq!(
+            worker.join_until(Instant::now() + Duration::from_secs(2)),
+            JoinStatus::Joined
+        );
+        assert!(governor.all_workers_joined());
     }
 }

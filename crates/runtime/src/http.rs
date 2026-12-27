@@ -3,7 +3,7 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use prsocial_contracts::{
@@ -17,6 +17,7 @@ use ureq::{Agent, Error as UreqError};
 
 use crate::policy;
 use crate::resolver::ValidatingResolver;
+use crate::resources::{RuntimeResources, WorkerCategory};
 use crate::session::CookieSession;
 
 const MAX_CA_BUNDLE_BYTES: u64 = 1024 * 1024;
@@ -26,15 +27,27 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct HttpClient {
     root_certs: RootCerts,
+    resources: Arc<RuntimeResources>,
 }
 
 impl HttpClient {
+    #[cfg(test)]
     pub(crate) fn new(extra_ca_bundle: Option<&Path>) -> Result<Self, RuntimeError> {
+        Self::with_resources(extra_ca_bundle, RuntimeResources::isolated())
+    }
+
+    pub(crate) fn with_resources(
+        extra_ca_bundle: Option<&Path>,
+        resources: Arc<RuntimeResources>,
+    ) -> Result<Self, RuntimeError> {
         let root_certs = match extra_ca_bundle {
             Some(path) => RootCerts::Specific(Arc::new(load_ca_bundle(path)?)),
             None => RootCerts::WebPki,
         };
-        Ok(Self { root_certs })
+        Ok(Self {
+            root_certs,
+            resources,
+        })
     }
 
     pub(crate) fn send(
@@ -89,7 +102,7 @@ impl HttpClient {
                 .body(body.clone())
                 .map_err(|_| RuntimeError::invalid("http-request", "invalid HTTP request"))?;
 
-            let hop = execute_hop(&agent, req, ctx, &denied)?;
+            let hop = execute_hop(&self.resources, &agent, req, ctx, &denied)?;
             let status = hop.status;
             for value in hop.headers.get_all("set-cookie").iter() {
                 if let Ok(value) = value.to_str() {
@@ -173,7 +186,8 @@ impl HttpClient {
             .tls_config(tls)
             .build();
 
-        let (resolver, denied) = ValidatingResolver::new(ctx.network.clone());
+        let (resolver, denied) =
+            ValidatingResolver::new(ctx.network.clone(), Arc::clone(&self.resources));
         let connector = ().chain(TcpConnector::default()).chain(RustlsConnector::default());
         let agent = Agent::with_parts(config, connector, resolver);
         Ok((agent, denied))
@@ -241,71 +255,79 @@ struct HopOutcome {
 }
 
 fn execute_hop(
+    resources: &Arc<RuntimeResources>,
     agent: &Agent,
     req: Request<Vec<u8>>,
     ctx: &ExecContext,
     denied: &AtomicBool,
 ) -> Result<HopOutcome, RuntimeError> {
-    let done = Arc::new(AtomicBool::new(false));
-    let thread_done = Arc::clone(&done);
     let watch_agent = agent.clone();
     let deadline = ctx.deadline;
-    thread::scope(|scope| {
-        let handle = scope.spawn(move || {
-            while !thread_done.load(Ordering::Acquire) {
-                if Instant::now() >= deadline || ctx.is_cancelled() {
-                    watch_agent.shutdown();
-                    return;
-                }
-                thread::sleep(Duration::from_millis(20));
+    let worker_ctx = ctx.clone();
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    let watchdog = resources.spawn_worker(
+        WorkerCategory::HttpWatchdog,
+        None,
+        Some(deadline),
+        move |token| loop {
+            match done_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-        });
-        let outcome = (|| -> Result<HopOutcome, RuntimeError> {
-            let response = agent
-                .run(req)
-                .map_err(|error| map_ureq_error(error, denied, ctx))?;
-            let status = response.status().as_u16();
-            let headers = response.headers().clone();
-            let location = headers
-                .get("location")
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
-            let redirect = location.is_some() && is_redirect(status);
-            let body = if redirect {
-                Vec::new()
-            } else {
-                let max_body =
-                    usize::try_from(ctx.network.max_response_bytes).unwrap_or(usize::MAX);
-                let (_, response_body) = response.into_parts();
-                let mut reader = response_body.into_reader();
-                let mut bytes = Vec::new();
-                let mut buf = [0u8; BODY_CHUNK];
-                loop {
-                    ctx.check()?;
-                    let read = reader
-                        .read(&mut buf)
-                        .map_err(|error| map_io_error(error, denied, ctx))?;
-                    if read == 0 {
-                        break;
-                    }
-                    if bytes.len().saturating_add(read) > max_body {
-                        return Err(RuntimeError::TooLarge);
-                    }
-                    bytes.extend_from_slice(&buf[..read]);
+            if token.is_cancelled() || Instant::now() >= deadline || worker_ctx.is_cancelled() {
+                watch_agent.shutdown();
+                return;
+            }
+        },
+    )?;
+    let outcome = (|| -> Result<HopOutcome, RuntimeError> {
+        let response = agent
+            .run(req)
+            .map_err(|error| map_ureq_error(error, denied, ctx))?;
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let location = headers
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let redirect = location.is_some() && is_redirect(status);
+        let body = if redirect {
+            Vec::new()
+        } else {
+            let max_body = usize::try_from(ctx.network.max_response_bytes).unwrap_or(usize::MAX);
+            let (_, response_body) = response.into_parts();
+            let mut reader = response_body.into_reader();
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; BODY_CHUNK];
+            loop {
+                ctx.check()?;
+                let read = reader
+                    .read(&mut buf)
+                    .map_err(|error| map_io_error(error, denied, ctx))?;
+                if read == 0 {
+                    break;
                 }
-                bytes
-            };
-            Ok(HopOutcome {
-                status,
-                headers,
-                location,
-                body,
-            })
-        })();
-        done.store(true, Ordering::Release);
-        let _ = handle.join();
-        outcome
-    })
+                if bytes.len().saturating_add(read) > max_body {
+                    return Err(RuntimeError::TooLarge);
+                }
+                bytes.extend_from_slice(&buf[..read]);
+            }
+            bytes
+        };
+        Ok(HopOutcome {
+            status,
+            headers,
+            location,
+            body,
+        })
+    })();
+    drop(done_tx);
+    if watchdog.join_until(Instant::now() + Duration::from_secs(1))
+        != crate::resources::JoinStatus::Joined
+    {
+        watchdog.mark_blocked();
+    }
+    outcome
 }
 
 fn map_ureq_error(error: UreqError, denied: &AtomicBool, ctx: &ExecContext) -> RuntimeError {
@@ -381,6 +403,7 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
     use std::thread::JoinHandle;
 
     fn test_context(policy: NetworkPolicy) -> (ExecContext, Arc<AtomicBool>) {
@@ -608,6 +631,7 @@ mod tls_tests {
     use std::io::Write as _;
     use std::net::TcpListener;
     use std::sync::Arc;
+    use std::thread;
 
     fn context(policy: NetworkPolicy) -> ExecContext {
         ExecContext::new(
