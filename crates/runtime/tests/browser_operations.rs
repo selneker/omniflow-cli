@@ -16,6 +16,8 @@ use prsocial_contracts::{
 };
 use prsocial_runtime::{RuntimeConfig, RuntimeHost};
 
+mod common;
+
 const PAGE_TEMPLATE: &str = r#"<!doctype html>
 <html>
 <head><title>operations fixture</title></head>
@@ -48,11 +50,6 @@ document.getElementById('keytarget').addEventListener('keydown', (event) => {
 </script>
 </body>
 </html>"#;
-
-fn chrome_path() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap())
-        .join(".cache/ms-playwright/chromium-1255/chrome-linux64/chrome")
-}
 
 fn profile_count() -> usize {
     fs::read_dir(std::env::temp_dir())
@@ -260,12 +257,11 @@ fn assert_invalid<T: std::fmt::Debug>(result: Result<T, RuntimeError>) {
 
 #[test]
 fn browser_interactions_wait_extract_and_navigation_are_enforced() {
-    let chrome = chrome_path();
-    assert!(
-        chrome.is_file(),
-        "cached Chromium not found at {}",
-        chrome.display()
-    );
+    let Some(chrome) =
+        common::browser_or_skip("browser_interactions_wait_extract_and_navigation_are_enforced")
+    else {
+        return;
+    };
     let fixture = Fixture::start();
     let artifact_dir = tempfile::tempdir().unwrap();
     let policy = fixture.policy();
@@ -802,12 +798,11 @@ fn browser_interactions_wait_extract_and_navigation_are_enforced() {
 
 #[test]
 fn browser_capabilities_cancellation_deadline_and_cleanup() {
-    let chrome = chrome_path();
-    assert!(
-        chrome.is_file(),
-        "cached Chromium not found at {}",
-        chrome.display()
-    );
+    let Some(chrome) =
+        common::browser_or_skip("browser_capabilities_cancellation_deadline_and_cleanup")
+    else {
+        return;
+    };
 
     let unavailable = RuntimeHost::new_with_test_enforcement(RuntimeConfig {
         browser_path: Some(PathBuf::from("/nonexistent/prsocial-chrome")),

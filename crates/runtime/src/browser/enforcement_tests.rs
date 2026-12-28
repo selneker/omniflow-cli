@@ -6,16 +6,10 @@ use prsocial_contracts::{
 };
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-
-fn chrome_path() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap())
-        .join(".cache/ms-playwright/chromium-1255/chrome-linux64/chrome")
-}
 
 struct Fixture {
     origin_port: u16,
@@ -324,12 +318,11 @@ fn wait_request(fixture: &Fixture, path: &str) -> bool {
 
 #[test]
 fn enforcement_evidence_observes_each_traffic_class_and_allowed_controls() {
-    let chrome = chrome_path();
-    assert!(
-        chrome.is_file(),
-        "cached Chromium not found at {}",
-        chrome.display()
-    );
+    let Some(chrome) = crate::test_support::browser_or_skip(
+        "browser::enforcement_tests::enforcement_evidence_observes_each_traffic_class_and_allowed_controls",
+    ) else {
+        return;
+    };
     let fixture = Fixture::start();
     let artifact_dir = tempfile::tempdir().unwrap();
     let policy = fixture.policy();

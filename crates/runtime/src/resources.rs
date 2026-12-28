@@ -1665,6 +1665,38 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_workers_cannot_consume_reserved_dns_slots() {
+        let resources = RuntimeResources::isolated();
+        let mut workers = Vec::new();
+        for _ in 0..(MAX_LIVE_WORKERS - DNS_WORKER_RESERVATION) {
+            workers.push(spawn_blocked(&resources, WorkerCategory::Other, None));
+        }
+        assert_eq!(resources.governor().live_workers(), 30);
+        assert!(
+            resources
+                .spawn_worker(WorkerCategory::Other, None, None, |_| {})
+                .is_err()
+        );
+        for _ in 0..DNS_WORKER_RESERVATION {
+            workers.push(spawn_blocked(&resources, WorkerCategory::Dns, None));
+        }
+        assert_eq!(resources.governor().live_workers(), MAX_LIVE_WORKERS);
+        assert!(
+            resources
+                .spawn_worker(WorkerCategory::Dns, None, None, |_| {})
+                .is_err()
+        );
+        for (handle, release) in workers {
+            let _ = release.send(());
+            assert_eq!(
+                handle.join_until(Instant::now() + Duration::from_secs(2)),
+                JoinStatus::Joined
+            );
+        }
+        assert!(resources.governor().all_workers_joined());
+    }
+
+    #[test]
     fn eight_blocked_workers_stop_admission() {
         let resources = RuntimeResources::isolated();
         let mut workers = Vec::new();

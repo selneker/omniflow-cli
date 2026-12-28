@@ -1,7 +1,6 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
@@ -13,10 +12,7 @@ use prsocial_contracts::{
 };
 use prsocial_runtime::{RuntimeConfig, RuntimeHost};
 
-fn chrome_path() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap())
-        .join(".cache/ms-playwright/chromium-1255/chrome-linux64/chrome")
-}
+mod common;
 
 struct Fixture {
     origin_port: u16,
@@ -154,12 +150,11 @@ fn handle_origin(mut stream: TcpStream, _origin_port: u16, blocked_port: u16) {
 
 #[test]
 fn browser_network_policy_blocks_redirect_subresource_websocket_and_service_worker() {
-    let chrome = chrome_path();
-    assert!(
-        chrome.is_file(),
-        "cached Chromium not found at {}",
-        chrome.display()
-    );
+    let Some(chrome) = common::browser_or_skip(
+        "browser_network_policy_blocks_redirect_subresource_websocket_and_service_worker",
+    ) else {
+        return;
+    };
     let fixture = Fixture::start();
     let artifact_dir = tempfile::tempdir().unwrap();
     let policy = NetworkPolicy {

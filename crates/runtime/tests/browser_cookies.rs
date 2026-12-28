@@ -1,6 +1,5 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,10 +13,7 @@ use prsocial_contracts::{
 };
 use prsocial_runtime::{RuntimeConfig, RuntimeHost};
 
-fn chrome_path() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap())
-        .join(".cache/ms-playwright/chromium-1255/chrome-linux64/chrome")
-}
+mod common;
 
 struct Fixture {
     port: u16,
@@ -144,8 +140,10 @@ fn context(policy: NetworkPolicy, artifact_dir: &std::path::Path) -> ExecContext
 
 #[test]
 fn browser_cookie_snapshot_round_trip_and_deletion() {
-    let chrome = chrome_path();
-    assert!(chrome.is_file());
+    let Some(chrome) = common::browser_or_skip("browser_cookie_snapshot_round_trip_and_deletion")
+    else {
+        return;
+    };
     let fixture = Fixture::start();
     let artifact_dir = tempfile::tempdir().unwrap();
     let policy = fixture.policy();

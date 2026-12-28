@@ -13,10 +13,7 @@ use prsocial_contracts::{
 };
 use prsocial_runtime::{RuntimeConfig, RuntimeHost};
 
-fn chrome_path() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap())
-        .join(".cache/ms-playwright/chromium-1255/chrome-linux64/chrome")
-}
+mod common;
 
 fn profile_count() -> usize {
     std::fs::read_dir(std::env::temp_dir())
@@ -140,8 +137,11 @@ fn host(chrome: PathBuf) -> RuntimeHost {
 
 #[test]
 fn blocked_browser_operations_are_bounded_and_cleanup_survives_expired_context() {
-    let chrome = chrome_path();
-    assert!(chrome.is_file());
+    let Some(chrome) = common::browser_or_skip(
+        "blocked_browser_operations_are_bounded_and_cleanup_survives_expired_context",
+    ) else {
+        return;
+    };
     let fixture = Fixture::start();
     let artifact_dir = tempfile::tempdir().unwrap();
     let policy = fixture.policy();

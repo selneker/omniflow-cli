@@ -1,4 +1,9 @@
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "browser-test-enforcement",
+    prsocial_test_enforcement,
+    debug_assertions
+))]
 mod enforcement_tests;
 mod navigation;
 pub(crate) mod proxy;
@@ -121,7 +126,12 @@ impl BrowserHandle {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        feature = "browser-test-enforcement",
+        prsocial_test_enforcement,
+        debug_assertions
+    ))]
     pub(crate) fn open_with_observer(
         binary: &Path,
         ctx: &ExecContext,

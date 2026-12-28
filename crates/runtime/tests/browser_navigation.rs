@@ -1,6 +1,5 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -14,10 +13,7 @@ use prsocial_contracts::{
 };
 use prsocial_runtime::{RuntimeConfig, RuntimeHost};
 
-fn chrome_path() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap())
-        .join(".cache/ms-playwright/chromium-1255/chrome-linux64/chrome")
-}
+mod common;
 
 struct Fixture {
     port: u16,
@@ -172,8 +168,11 @@ fn page_text(
 
 #[test]
 fn navigation_waits_correlate_redirects_timeouts_and_interactions() {
-    let chrome = chrome_path();
-    assert!(chrome.is_file());
+    let Some(chrome) =
+        common::browser_or_skip("navigation_waits_correlate_redirects_timeouts_and_interactions")
+    else {
+        return;
+    };
     let fixture = Fixture::start();
     let artifact_dir = tempfile::tempdir().unwrap();
     let host = RuntimeHost::new_with_test_enforcement(RuntimeConfig {
@@ -328,8 +327,10 @@ fn navigation_waits_correlate_redirects_timeouts_and_interactions() {
 
 #[test]
 fn navigation_redirect_limit_is_counted_and_enforced() {
-    let chrome = chrome_path();
-    assert!(chrome.is_file());
+    let Some(chrome) = common::browser_or_skip("navigation_redirect_limit_is_counted_and_enforced")
+    else {
+        return;
+    };
     let fixture = Fixture::start();
     let artifact_dir = tempfile::tempdir().unwrap();
     let host = RuntimeHost::new_with_test_enforcement(RuntimeConfig {

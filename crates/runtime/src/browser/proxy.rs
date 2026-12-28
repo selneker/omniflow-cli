@@ -53,7 +53,12 @@ pub(crate) struct ProxyObserver {
 }
 
 impl ProxyObserver {
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        feature = "browser-test-enforcement",
+        prsocial_test_enforcement,
+        debug_assertions
+    ))]
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             decisions: Mutex::new(Vec::new()),
@@ -69,7 +74,12 @@ impl ProxyObserver {
         });
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        feature = "browser-test-enforcement",
+        prsocial_test_enforcement,
+        debug_assertions
+    ))]
     pub(crate) fn decisions(&self) -> Vec<ProxyDecision> {
         lock_unpoisoned(&self.decisions).clone()
     }

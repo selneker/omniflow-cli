@@ -3,6 +3,23 @@
 //! This crate implements the frozen `prsocial_contracts::Runtime` interface.
 //! It contains no workflow engine, no SQLite access and no second execution trait.
 
+#[cfg(all(feature = "browser-test-enforcement", not(prsocial_test_enforcement)))]
+compile_error!(
+    "feature `browser-test-enforcement` requires `--cfg prsocial_test_enforcement`; \
+     it is only for the dedicated debug browser test configuration"
+);
+#[cfg(all(not(feature = "browser-test-enforcement"), prsocial_test_enforcement))]
+compile_error!(
+    "`--cfg prsocial_test_enforcement` requires feature `browser-test-enforcement`; \
+     it is only for the dedicated debug browser test configuration"
+);
+#[cfg(all(
+    feature = "browser-test-enforcement",
+    prsocial_test_enforcement,
+    not(debug_assertions)
+))]
+compile_error!("test browser enforcement is only available in debug builds");
+
 mod browser;
 mod config;
 mod html;
@@ -13,6 +30,13 @@ mod policy;
 mod resolver;
 mod resources;
 mod session;
+#[cfg(all(
+    feature = "browser-test-enforcement",
+    prsocial_test_enforcement,
+    debug_assertions
+))]
+#[doc(hidden)]
+pub mod test_support;
 
 pub use config::RuntimeConfig;
 
@@ -53,7 +77,11 @@ impl RuntimeHost {
     }
 
     #[doc(hidden)]
-    #[cfg(debug_assertions)]
+    #[cfg(all(
+        feature = "browser-test-enforcement",
+        prsocial_test_enforcement,
+        debug_assertions
+    ))]
     pub fn new_with_test_enforcement(config: RuntimeConfig) -> Result<Self, RuntimeError> {
         Self::new_inner(config, true)
     }

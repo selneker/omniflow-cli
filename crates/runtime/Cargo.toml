@@ -6,6 +6,45 @@ rust-version = "1.85"
 description = "Local-first HTTP, HTML, browser and platform runtime for PR.SOCIAL CLI"
 publish = false
 
+[features]
+default = []
+browser-test-enforcement = []
+
+[[test]]
+name = "browser_artifacts"
+path = "tests/browser_artifacts.rs"
+required-features = ["browser-test-enforcement"]
+
+[[test]]
+name = "browser_cancellation"
+path = "tests/browser_cancellation.rs"
+required-features = ["browser-test-enforcement"]
+
+[[test]]
+name = "browser_capabilities"
+path = "tests/browser_capabilities.rs"
+required-features = ["browser-test-enforcement"]
+
+[[test]]
+name = "browser_cookies"
+path = "tests/browser_cookies.rs"
+required-features = ["browser-test-enforcement"]
+
+[[test]]
+name = "browser_enforcement"
+path = "tests/browser_enforcement.rs"
+required-features = ["browser-test-enforcement"]
+
+[[test]]
+name = "browser_navigation"
+path = "tests/browser_navigation.rs"
+required-features = ["browser-test-enforcement"]
+
+[[test]]
+name = "browser_operations"
+path = "tests/browser_operations.rs"
+required-features = ["browser-test-enforcement"]
+
 [dependencies]
 prsocial-contracts = { path = "../contracts" }
 ureq = { version = "=3.6.0", default-features = false, features = [
