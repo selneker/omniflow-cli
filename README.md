@@ -109,6 +109,7 @@ Trusted network settings live in `TrustedNetworkConfig` in the contracts crate. 
 ```text
 .
 ├── Cargo.toml                 # Workspace manifest
+├── LICENSE                    # MIT license
 ├── rust-toolchain.toml        # Pinned Rust 1.85.0 toolchain
 ├── crates/
 │   ├── cli/                   # `prsocial` binary
@@ -137,7 +138,7 @@ The tree still has clear unfinished parts:
 
 ## Contributing
 
-1. Fork the repository and create a branch from `feat/runtime-platform`.
+1. Fork the repository and create a branch from `main`.
 2. Keep changes focused. Match the existing crate boundaries: contracts stay free of I/O engines, runtime stays free of workflow and SQLite state.
 3. Format and lint with the pinned toolchain:
 
@@ -150,7 +151,7 @@ The tree still has clear unfinished parts:
 
 ## License
 
-No license is specified yet. There is no `LICENSE` file in this repository.
+This project is licensed under the MIT License. See [LICENSE](LICENSE).
 
 ## Author
 
